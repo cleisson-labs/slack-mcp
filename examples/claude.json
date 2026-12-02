@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "slack": {
+      "type": "stdio",
+      "command": "/absolute/path/to/slack-mcp",
+      "args": []
+    }
+  }
+}

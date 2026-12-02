@@ -1,0 +1,30 @@
+[package]
+name = "slack-mcp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Unofficial Slack MCP server with read, write, and native draft support using xoxc/xoxd browser session credentials"
+license = "MIT"
+readme = "README.md"
+keywords = ["mcp", "slack", "stdio"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+rmcp = { version = "3.12.0", default-features = false, features = ["server", "transport-io"] }
+tokio = { version = "1", features = ["macros", "rt", "time", "net", "io-util", "io-std", "fs", "signal", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2.5.9"
+uuid = { version = "1", features = ["v4"] }
+# Hostnames are compared as exact ASCII; this stub IDNA back end avoids the ICU4X data tree.
+idna_adapter = "=1.0.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["process"] }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true

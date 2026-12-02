@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '29 8 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  security:
+    permissions:
+      contents: read
+    uses: cleisson-labs/.github/.github/workflows/security.yml@60b15e5b04ddffadb717dc4903287ac55637d5cc # v1.0.1
+
+  docs:
+    permissions:
+      contents: read
+    uses: cleisson-labs/.github/.github/workflows/docs.yml@60b15e5b04ddffadb717dc4903287ac55637d5cc # v1.0.1
+    with:
+      external: ${{ github.event_name == 'schedule' }}
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux, macos]
+    permissions:
+      contents: read
+    uses: cleisson-labs/.github/.github/workflows/rust.yml@60b15e5b04ddffadb717dc4903287ac55637d5cc # v1.0.1
+    with:
+      platform: ${{ matrix.platform }}
+      msrv: ${{ matrix.platform == 'linux' && '1.89.0' || '' }}
+      coverage: ${{ matrix.platform == 'linux' }}
+
+  dependencies:
+    permissions:
+      contents: read
+    uses: cleisson-labs/.github/.github/workflows/rust-audit.yml@60b15e5b04ddffadb717dc4903287ac55637d5cc # v1.0.1
+
+  codeql:
+    permissions:
+      contents: read
+      security-events: write
+    uses: cleisson-labs/.github/.github/workflows/codeql.yml@60b15e5b04ddffadb717dc4903287ac55637d5cc # v1.0.1
+    with:
+      language: rust
+
+  ci-ok:
+    if: always()
+    needs: [security, docs, test, dependencies, codeql]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -e 'length > 0 and all(.[]; .result == "success")' <<<"$RESULTS"

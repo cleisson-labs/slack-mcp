@@ -1,0 +1,303 @@
+use std::collections::HashMap;
+
+use serde_json::{Map, Value, json};
+use url::Url;
+
+use crate::{drafts, error::Failure};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlackLink {
+    pub channel_id: String,
+    pub ts: String,
+    pub thread_ts: Option<String>,
+}
+
+/// Parses `https://<workspace>.slack.com/archives/<CHANNEL>/p<16-digits>[?thread_ts=...]`
+pub fn parse_slack_link(raw: &str) -> Result<SlackLink, Failure> {
+    let url = Url::parse(raw.trim())
+        .map_err(|_| Failure::new("INVALID_INPUT", "Link must be a valid Slack message URL."))?;
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    if url.scheme() != "https" || (host != "slack.com" && !host.ends_with(".slack.com")) {
+        return Err(Failure::new(
+            "INVALID_INPUT",
+            "Link must use https://*.slack.com.",
+        ));
+    }
+    let segments: Vec<&str> = url
+        .path_segments()
+        .map(|s| s.filter(|part| !part.is_empty()).collect())
+        .unwrap_or_default();
+    if segments.len() < 3 || segments[0] != "archives" {
+        return Err(Failure::new(
+            "INVALID_INPUT",
+            "Slack message URL must match /archives/<channel_id>/p<timestamp>.",
+        ));
+    }
+    let channel_id = segments[1].to_string();
+    let p_part = segments[2]
+        .strip_prefix('p')
+        .ok_or_else(|| Failure::new("INVALID_INPUT", "Invalid Slack message timestamp segment."))?;
+    if p_part.len() < 10 || !p_part.chars().all(|c| c.is_ascii_digit()) {
+        return Err(Failure::new(
+            "INVALID_INPUT",
+            "Invalid Slack message timestamp segment.",
+        ));
+    }
+    let split = p_part.len() - 6;
+    let ts = format!("{}.{}", &p_part[..split], &p_part[split..]);
+    let mut thread_ts = None;
+    for (k, v) in url.query_pairs() {
+        if k == "thread_ts" && !v.is_empty() {
+            thread_ts = Some(v.into_owned());
+        }
+    }
+    Ok(SlackLink {
+        channel_id,
+        ts,
+        thread_ts,
+    })
+}
+
+pub fn format_permalink(workspace_url: Option<&str>, channel_id: &str, ts: &str) -> Option<String> {
+    let base = workspace_url?.trim_end_matches('/');
+    let digits = ts.replace('.', "");
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!("{base}/archives/{channel_id}/p{digits}"))
+}
+
+pub fn truncate_text(text: &str, max_chars: Option<usize>) -> (String, bool) {
+    let Some(limit) = max_chars else {
+        return (text.to_string(), false);
+    };
+    let count = text.chars().count();
+    if count <= limit {
+        return (text.to_string(), false);
+    }
+    let truncated: String = text.chars().take(limit).collect();
+    (truncated, true)
+}
+
+pub fn normalize_message(
+    msg: &Value,
+    channel_id: Option<&str>,
+    users: &HashMap<String, String>,
+    workspace_url: Option<&str>,
+    max_chars: Option<usize>,
+) -> Value {
+    let mut out = Map::new();
+    let ts = msg["ts"].as_str().unwrap_or_default();
+    if !ts.is_empty() {
+        out.insert("ts".into(), json!(ts));
+    }
+    let resolved_channel = channel_id.or_else(|| msg["channel"]["id"].as_str());
+    if let Some(ch) = resolved_channel {
+        out.insert("channelId".into(), json!(ch));
+        if let Some(name) = msg["channel"]["name"].as_str() {
+            out.insert("channelName".into(), json!(name));
+        }
+        if let Some(link) = msg["permalink"]
+            .as_str()
+            .map(ToString::to_string)
+            .or_else(|| format_permalink(workspace_url, ch, ts))
+        {
+            out.insert("permalink".into(), json!(link));
+        }
+    } else if let Some(link) = msg["permalink"].as_str() {
+        out.insert("permalink".into(), json!(link));
+    }
+
+    if let Some(user_id) = msg["user"].as_str().or_else(|| msg["bot_id"].as_str()) {
+        out.insert("userId".into(), json!(user_id));
+        if let Some(name) = users
+            .get(user_id)
+            .map(String::as_str)
+            .or_else(|| msg["username"].as_str())
+        {
+            out.insert("userName".into(), json!(name));
+        }
+    } else if let Some(username) = msg["username"].as_str() {
+        out.insert("userName".into(), json!(username));
+    }
+
+    let raw_text = msg["text"].as_str().unwrap_or_default();
+    let (text, truncated) = truncate_text(raw_text, max_chars);
+    out.insert("text".into(), json!(text));
+    if truncated {
+        out.insert("truncated".into(), json!(true));
+    }
+
+    if let Some(thread_ts) = msg["thread_ts"].as_str() {
+        out.insert("threadTs".into(), json!(thread_ts));
+    }
+    if let Some(reply_count) = msg["reply_count"].as_u64()
+        && reply_count > 0
+    {
+        out.insert("replyCount".into(), json!(reply_count));
+    }
+    if let Some(subtype) = msg["subtype"].as_str() {
+        out.insert("subtype".into(), json!(subtype));
+    }
+    if let Some(reactions) = msg["reactions"].as_array()
+        && !reactions.is_empty()
+    {
+        let compact: Vec<Value> = reactions
+            .iter()
+            .map(|r| {
+                json!({
+                    "name": r["name"].as_str().unwrap_or_default(),
+                    "count": r["count"].as_u64().unwrap_or(0),
+                })
+            })
+            .collect();
+        out.insert("reactions".into(), Value::Array(compact));
+    }
+    if let Some(files) = msg["files"].as_array()
+        && !files.is_empty()
+    {
+        let compact: Vec<Value> = files
+            .iter()
+            .map(|f| {
+                json!({
+                    "id": f["id"].as_str().unwrap_or_default(),
+                    "name": f["name"].as_str().unwrap_or_default(),
+                    "mimetype": f["mimetype"].as_str().unwrap_or_default(),
+                    "permalink": f["permalink"].as_str().unwrap_or_default(),
+                })
+            })
+            .collect();
+        out.insert("files".into(), Value::Array(compact));
+    }
+    Value::Object(out)
+}
+
+pub fn normalize_channel(ch: &Value, users: &HashMap<String, String>) -> Value {
+    let mut out = Map::new();
+    let id = ch["id"].as_str().unwrap_or_default();
+    out.insert("id".into(), json!(id));
+
+    let kind = if ch["is_im"].as_bool() == Some(true) {
+        "im"
+    } else if ch["is_mpim"].as_bool() == Some(true) {
+        "mpim"
+    } else if ch["is_private"].as_bool() == Some(true) {
+        "private_channel"
+    } else {
+        "public_channel"
+    };
+    out.insert("type".into(), json!(kind));
+
+    if let Some(name) = ch["name"].as_str()
+        && !name.is_empty()
+    {
+        out.insert("name".into(), json!(name));
+    } else if let Some(user_id) = ch["user"].as_str() {
+        out.insert("userId".into(), json!(user_id));
+        if let Some(name) = users.get(user_id) {
+            out.insert("name".into(), json!(format!("@{name}")));
+        }
+    }
+    if let Some(topic) = ch["topic"]["value"].as_str()
+        && !topic.is_empty()
+    {
+        out.insert("topic".into(), json!(topic));
+    }
+    if let Some(purpose) = ch["purpose"]["value"].as_str()
+        && !purpose.is_empty()
+    {
+        out.insert("purpose".into(), json!(purpose));
+    }
+    if let Some(count) = ch["num_members"].as_u64() {
+        out.insert("memberCount".into(), json!(count));
+    }
+    if ch["is_archived"].as_bool() == Some(true) {
+        out.insert("archived".into(), json!(true));
+    }
+    Value::Object(out)
+}
+
+pub fn normalize_user(user: &Value) -> Value {
+    let profile = &user["profile"];
+    let mut out = Map::new();
+    out.insert("id".into(), json!(user["id"].as_str().unwrap_or_default()));
+    if let Some(name) = user["name"].as_str() {
+        out.insert("username".into(), json!(name));
+    }
+    if let Some(display) = profile["display_name"].as_str()
+        && !display.is_empty()
+    {
+        out.insert("displayName".into(), json!(display));
+    }
+    if let Some(real) = profile["real_name"]
+        .as_str()
+        .or_else(|| user["real_name"].as_str())
+        && !real.is_empty()
+    {
+        out.insert("realName".into(), json!(real));
+    }
+    if let Some(email) = profile["email"].as_str()
+        && !email.is_empty()
+    {
+        out.insert("email".into(), json!(email));
+    }
+    if let Some(title) = profile["title"].as_str()
+        && !title.is_empty()
+    {
+        out.insert("title".into(), json!(title));
+    }
+    if let Some(status) = profile["status_text"].as_str()
+        && !status.is_empty()
+    {
+        out.insert("statusText".into(), json!(status));
+    }
+    if user["is_bot"].as_bool() == Some(true) {
+        out.insert("isBot".into(), json!(true));
+    }
+    if user["deleted"].as_bool() == Some(true) {
+        out.insert("deleted".into(), json!(true));
+    }
+    Value::Object(out)
+}
+
+pub fn normalize_draft(draft: &Value) -> Value {
+    let mut out = Map::new();
+    out.insert(
+        "draftId".into(),
+        json!(draft["id"].as_str().unwrap_or_default()),
+    );
+    if let Some(msg_id) = draft["client_msg_id"].as_str() {
+        out.insert("clientMsgId".into(), json!(msg_id));
+    }
+    if let Some(dests) = draft["destinations"].as_array() {
+        out.insert("destinations".into(), Value::Array(dests.clone()));
+        if let Some(first) = dests.first() {
+            if let Some(ch) = first["channel_id"].as_str() {
+                out.insert("channelId".into(), json!(ch));
+            }
+            if let Some(thread) = first["thread_ts"].as_str() {
+                out.insert("threadTs".into(), json!(thread));
+            }
+        }
+    }
+    let text = drafts::extract_blocks_text(&draft["blocks"]);
+    out.insert("text".into(), json!(text));
+    if let Some(ts) = draft["last_updated_ts"].as_str() {
+        out.insert("lastUpdatedTs".into(), json!(ts));
+    }
+    if let Some(created) = draft["date_created"].as_u64() {
+        out.insert("dateCreated".into(), json!(created));
+    }
+    if let Some(scheduled) = draft["date_scheduled"].as_u64()
+        && scheduled > 0
+    {
+        out.insert("dateScheduled".into(), json!(scheduled));
+    }
+    if draft["is_sent"].as_bool() == Some(true) {
+        out.insert("isSent".into(), json!(true));
+    }
+    if draft["is_deleted"].as_bool() == Some(true) {
+        out.insert("isDeleted".into(), json!(true));
+    }
+    Value::Object(out)
+}
