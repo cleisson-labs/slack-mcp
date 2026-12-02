@@ -2,6 +2,9 @@
 
 [![CI](https://github.com/cleisson-labs/slack-mcp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/cleisson-labs/slack-mcp/actions/workflows/ci.yml)
 [![License](https://img.shields.io/github/license/cleisson-labs/slack-mcp)](LICENSE)
+[![Latest release](https://img.shields.io/github/v/release/cleisson-labs/slack-mcp)](https://github.com/cleisson-labs/slack-mcp/releases/latest)
+[![Coverage report](https://img.shields.io/badge/coverage-CI_report-blue)](https://github.com/cleisson-labs/slack-mcp/actions/workflows/ci.yml?query=branch%3Amain)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/cleisson-labs/slack-mcp/badge)](https://scorecard.dev/viewer/?uri=github.com/cleisson-labs/slack-mcp)
 
 An unofficial Slack MCP server in Rust for Codex, Claude Code, and Antigravity CLI with full **read**, **write**, and **native Slack draft** support using browser session credentials (`xoxc`/`xoxd`).
 
@@ -9,13 +12,23 @@ Unlike OAuth-only endpoints that require workspace admin app approval or third-p
 
 ## Build and sign in
 
-Building requires Rust 1.89+.
+Building from source requires Rust 1.89+. Prebuilt macOS and Linux archives with SHA-256 checksums and GitHub build provenance attestations are published on [GitHub Releases](https://github.com/cleisson-labs/slack-mcp/releases).
 
 ```sh
 cd slack-mcp
 cargo install --locked --path .   # or: cargo build --release --locked
 slack-mcp auth login
 slack-mcp --status
+```
+
+To verify a downloaded release archive against its signed provenance attestation:
+
+```sh
+gh attestation verify slack-mcp-v0.1.0-aarch64-apple-darwin.tar.gz \
+  --repo cleisson-labs/slack-mcp \
+  --signer-workflow cleisson-labs/.github/.github/workflows/release.yml \
+  --source-ref refs/tags/v0.1.0 \
+  --deny-self-hosted-runners
 ```
 
 To migrate existing `xoxc`/`xoxd` credentials from an env file (such as `~/.codex/mcp-secrets/slack.env`):
@@ -111,6 +124,8 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 cargo build --release --locked
 ```
+
+See [docs/verification.md](docs/verification.md) for the recorded verification results, binary measurements, and known limits.
 
 ## Security and disclaimer
 

@@ -23,6 +23,10 @@ work without credentials or network access.
 - Automated tests must run offline against local loopback mock HTTP servers.
   Never send messages, create/delete drafts, or mutate a real Slack workspace in
   automated tests.
+- Record verification updates in `docs/verification.md` with metadata only
+  (counts, timings, sizes, and error codes — never tokens or message text).
+- Releases are cut only with annotated semantic version tags (`vX.Y.Z`) matching
+  `Cargo.toml` on an ancestor of `main`. Never move a published version tag.
 
 Verification from this directory:
 

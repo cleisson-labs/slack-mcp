@@ -11,10 +11,41 @@ on:
 permissions: {}
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    outputs:
+      rehearse: ${{ steps.release.outputs.rehearse }}
+    steps:
+      - if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Identify release-affecting changes
+        id: release
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          rehearse=false
+          if [[ "$EVENT" == push || "$EVENT" == workflow_dispatch ]]; then
+            rehearse=true
+          elif [[ "$EVENT" == pull_request ]]; then
+            git diff --no-renames --name-only -z HEAD^1 HEAD -- \
+              '.github/workflows/ci.yml' '.github/workflows/release*.yml' \
+              'Cargo.toml' 'Cargo.lock' > "$RUNNER_TEMP/release-paths"
+            if [[ -s "$RUNNER_TEMP/release-paths" ]]; then
+              rehearse=true
+            fi
+          fi
+          echo "rehearse=$rehearse" >> "$GITHUB_OUTPUT"
+
   security:
     permissions:
       contents: read
@@ -25,7 +56,7 @@ jobs:
       contents: read
     uses: cleisson-labs/.github/.github/workflows/docs.yml@60b15e5b04ddffadb717dc4903287ac55637d5cc # v1.0.1
     with:
-      external: ${{ github.event_name == 'schedule' }}
+      external: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
 
   test:
     strategy:
@@ -40,25 +71,65 @@ jobs:
       msrv: ${{ matrix.platform == 'linux' && '1.89.0' || '' }}
       coverage: ${{ matrix.platform == 'linux' }}
 
+  windows:
+    # Windows supports synthetic compilation and lint verification.
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+          cache-bin: false
+      - name: Check
+        run: cargo +stable check --locked --lib --bins
+      - name: Lint
+        run: cargo +stable clippy --locked --lib --bins -- -D warnings
+
   dependencies:
     permissions:
       contents: read
     uses: cleisson-labs/.github/.github/workflows/rust-audit.yml@60b15e5b04ddffadb717dc4903287ac55637d5cc # v1.0.1
 
+  release-rehearsal:
+    needs: changes
+    if: needs.changes.outputs.rehearse == 'true'
+    permissions:
+      contents: read
+    uses: $/.github/workflows/release-build.yml
+
   codeql:
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, rust]
     permissions:
       contents: read
       security-events: write
     uses: cleisson-labs/.github/.github/workflows/codeql.yml@60b15e5b04ddffadb717dc4903287ac55637d5cc # v1.0.1
     with:
-      language: rust
+      language: ${{ matrix.language }}
 
   ci-ok:
     if: always()
-    needs: [security, docs, test, dependencies, codeql]
+    needs: [changes, security, docs, test, windows, dependencies, release-rehearsal, codeql]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
+    permissions: {}
     steps:
-      - env:
+      - name: Require every CI job to pass
+        env:
           RESULTS: ${{ toJSON(needs) }}
-        run: jq -e 'length > 0 and all(.[]; .result == "success")' <<<"$RESULTS"
+        run: |
+          jq -e '
+            (.changes.outputs.rehearse) as $rehearse
+            | ($rehearse == "true" or $rehearse == "false")
+              and (.["release-rehearsal"].result == (if $rehearse == "true" then "success" else "skipped" end))
+              and (del(.["release-rehearsal"]) | all(.[]; .result == "success"))
+          ' <<< "$RESULTS"
