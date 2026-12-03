@@ -2,33 +2,70 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::{
-    client::SlackClient,
+    client::{self, SlackClient},
     drafts,
     error::Failure,
     normalize,
-    operations::{opt_bool, opt_str, opt_u64, req_str},
+    operations::{
+        opt_blocks, opt_bool, opt_bool_explicit, opt_str, opt_text, opt_u64, opt_u64_positive,
+        req_str, req_text,
+    },
 };
 
+const MAX_DRAFTS_PAGES: usize = 10;
+
 pub async fn list_drafts(client: &SlackClient, map: &Map<String, Value>) -> Result<Value, Failure> {
-    let limit = opt_u64(map, "limit", 50, 1, 100)?;
+    let limit = opt_u64(map, "limit", 50, 1, 100)? as usize;
     let include_sent = opt_bool(map, "includeSent", false)?;
-    let resp = client
-        .call_form("drafts.list", &[("limit", limit.to_string())])
-        .await?;
-    let drafts_list: Vec<Value> = resp["drafts"]
-        .as_array()
-        .map(|list| {
-            list.iter()
-                .filter(|d| d["is_deleted"].as_bool() != Some(true))
-                .filter(|d| include_sent || d["is_sent"].as_bool() != Some(true))
-                .map(normalize::normalize_draft)
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut collected = Vec::new();
+    let mut cursor = String::new();
+    let mut has_more = false;
+
+    for page in 0..MAX_DRAFTS_PAGES {
+        let mut params = vec![("limit", "100".to_string())];
+        if !cursor.is_empty() {
+            params.push(("cursor", cursor.clone()));
+        }
+        let resp = client.call_form("drafts.list", &params).await?;
+        if let Some(list) = resp["drafts"].as_array() {
+            for draft in list {
+                if draft["is_deleted"].as_bool() == Some(true) {
+                    continue;
+                }
+                if !include_sent && draft["is_sent"].as_bool() == Some(true) {
+                    continue;
+                }
+                if collected.len() == limit {
+                    has_more = true;
+                    break;
+                }
+                collected.push(normalize::normalize_draft(draft));
+            }
+        }
+        if has_more {
+            break;
+        }
+        let next = extract_drafts_next_cursor(&resp);
+        let page_has_more = resp["has_more"].as_bool().unwrap_or(false) || next.is_some();
+        match next {
+            Some(next_cursor) if next_cursor != cursor => {
+                if collected.len() >= limit || page + 1 == MAX_DRAFTS_PAGES {
+                    has_more = true;
+                    break;
+                }
+                cursor = next_cursor.to_string();
+            }
+            _ => {
+                has_more = page_has_more && next.is_none();
+                break;
+            }
+        }
+    }
+
     Ok(json!({
-        "count": drafts_list.len(),
-        "hasMore": resp["has_more"].as_bool().unwrap_or(false),
-        "drafts": drafts_list,
+        "count": collected.len(),
+        "hasMore": has_more,
+        "drafts": collected,
     }))
 }
 
@@ -36,10 +73,12 @@ pub async fn create_draft(
     client: &SlackClient,
     map: &Map<String, Value>,
 ) -> Result<Value, Failure> {
-    let channel_id = client.resolve_channel(req_str(map, "channel")?).await?;
+    let channel = req_str(map, "channel")?;
     let thread_ts = opt_str(map, "threadTs")?;
     let broadcast = opt_bool(map, "broadcast", false)?;
     let blocks = resolve_draft_blocks(map)?;
+    let scheduled = opt_u64_positive(map, "dateScheduled")?;
+    let channel_id = client.resolve_channel(channel).await?;
     let destinations = drafts::build_destinations(&channel_id, thread_ts, broadcast);
     let client_msg_id = Uuid::new_v4().to_string();
 
@@ -50,13 +89,7 @@ pub async fn create_draft(
         ("file_ids", "[]".to_string()),
         ("is_from_composer", "false".to_string()),
     ];
-    if let Some(scheduled) = map.get("dateScheduled").and_then(Value::as_u64) {
-        if scheduled == 0 {
-            return Err(Failure::new(
-                "INVALID_INPUT",
-                "Field 'dateScheduled' must be a positive Unix timestamp in seconds.",
-            ));
-        }
+    if let Some(scheduled) = scheduled {
         params.push(("date_scheduled", scheduled.to_string()));
     }
 
@@ -79,13 +112,18 @@ pub async fn update_draft(
 ) -> Result<Value, Failure> {
     let draft_id = req_str(map, "draftId")?;
     let blocks = resolve_draft_blocks(map)?;
+    let provided_last_updated = opt_str(map, "lastUpdatedTs")?;
+    let channel = opt_str(map, "channel")?;
+    let thread_ts = opt_str(map, "threadTs")?;
+    let broadcast = opt_bool_explicit(map, "broadcast")?;
     let existing = find_existing_draft(client, draft_id).await?;
 
-    let last_updated_ts = match opt_str(map, "lastUpdatedTs")? {
+    let last_updated_ts = match provided_last_updated {
         Some(ts) => ts.to_string(),
         None => existing
             .as_ref()
             .and_then(|d| d["last_updated_ts"].as_str())
+            .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .ok_or_else(|| {
                 Failure::new(
@@ -95,23 +133,39 @@ pub async fn update_draft(
             })?,
     };
 
-    let destinations = if let Some(channel) = opt_str(map, "channel")? {
+    let destinations = if let Some(channel) = channel {
         let channel_id = client.resolve_channel(channel).await?;
-        let thread_ts = opt_str(map, "threadTs")?;
-        let broadcast = opt_bool(map, "broadcast", false)?;
-        drafts::build_destinations(&channel_id, thread_ts, broadcast)
+        drafts::build_destinations(&channel_id, thread_ts, broadcast.unwrap_or(false))
     } else {
-        existing
+        let existing_dests = existing
             .as_ref()
             .and_then(|d| d.get("destinations"))
-            .filter(|v| v.is_array())
-            .cloned()
+            .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
             .ok_or_else(|| {
                 Failure::new(
                     "INVALID_INPUT",
                     "Specify 'channel' when updating a draft whose destinations cannot be loaded.",
                 )
-            })?
+            })?;
+        if thread_ts.is_none() && broadcast.is_none() {
+            existing_dests.clone()
+        } else {
+            let first = &existing_dests[0];
+            let channel_id = first["channel_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    Failure::new(
+                        "INVALID_INPUT",
+                        "Specify 'channel' when updating a draft whose destinations cannot be loaded.",
+                    )
+                })?;
+            let effective_thread =
+                thread_ts.or_else(|| first["thread_ts"].as_str().filter(|s| !s.is_empty()));
+            let effective_broadcast =
+                broadcast.unwrap_or_else(|| first["broadcast"].as_bool().unwrap_or(false));
+            drafts::build_destinations(channel_id, effective_thread, effective_broadcast)
+        }
     };
 
     let file_ids = existing
@@ -121,13 +175,26 @@ pub async fn update_draft(
         .cloned()
         .unwrap_or_else(|| json!([]));
 
-    let params = vec![
+    let mut params = vec![
         ("draft_id", draft_id.to_string()),
         ("client_last_updated_ts", last_updated_ts),
         ("destinations", destinations.to_string()),
         ("blocks", blocks.to_string()),
         ("file_ids", file_ids.to_string()),
     ];
+    if let Some(scheduled) = existing
+        .as_ref()
+        .and_then(|d| d["date_scheduled"].as_u64())
+        .filter(|&s| s > 0)
+    {
+        params.push(("date_scheduled", scheduled.to_string()));
+    }
+    if let Some(from_composer) = existing
+        .as_ref()
+        .and_then(|d| d["is_from_composer"].as_bool())
+    {
+        params.push(("is_from_composer", from_composer.to_string()));
+    }
     let resp = client.call_form("drafts.update", &params).await?;
     let draft = if resp["draft"].is_object() {
         normalize::normalize_draft(&resp["draft"])
@@ -142,11 +209,17 @@ pub async fn delete_draft(
     map: &Map<String, Value>,
 ) -> Result<Value, Failure> {
     let draft_id = req_str(map, "draftId")?;
-    let last_updated_ts = match opt_str(map, "lastUpdatedTs")? {
+    let provided_last_updated = opt_str(map, "lastUpdatedTs")?;
+    let last_updated_ts = match provided_last_updated {
         Some(ts) => ts.to_string(),
         None => find_existing_draft(client, draft_id)
             .await?
-            .and_then(|d| d["last_updated_ts"].as_str().map(ToString::to_string))
+            .and_then(|d| {
+                d["last_updated_ts"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            })
             .ok_or_else(|| {
                 Failure::new(
                     "NOT_FOUND",
@@ -170,34 +243,37 @@ pub async fn send_message(
     client: &SlackClient,
     map: &Map<String, Value>,
 ) -> Result<Value, Failure> {
-    let channel_id = client.resolve_channel(req_str(map, "channel")?).await?;
-    let text = req_str(map, "text")?;
+    let channel = req_str(map, "channel")?;
+    let text = req_text(map, "text")?;
+    let thread_ts = opt_str(map, "threadTs")?;
+    let reply_broadcast = opt_bool(map, "replyBroadcast", false)?;
+    let unfurl = opt_bool_explicit(map, "unfurlLinks")?;
+    let blocks = opt_blocks(map, false)?;
+    let channel_id = client.resolve_channel(channel).await?;
     let mut params = vec![("channel", channel_id.clone()), ("text", text.to_string())];
-    if let Some(thread_ts) = opt_str(map, "threadTs")? {
+    if let Some(thread_ts) = thread_ts {
         params.push(("thread_ts", thread_ts.to_string()));
-        if opt_bool(map, "replyBroadcast", false)? {
+        if reply_broadcast {
             params.push(("reply_broadcast", "true".into()));
         }
     }
-    if let Some(unfurl) = map.get("unfurlLinks").and_then(Value::as_bool) {
+    if let Some(unfurl) = unfurl {
         params.push(("unfurl_links", unfurl.to_string()));
     }
-    if let Some(blocks) = map.get("blocks") {
-        if !blocks.is_array() {
-            return Err(Failure::new(
-                "INVALID_INPUT",
-                "Field 'blocks' must be a JSON array.",
-            ));
-        }
+    if let Some(blocks) = blocks {
         params.push(("blocks", blocks.to_string()));
     }
     let resp = client.call_form("chat.postMessage", &params).await?;
+    let actual_channel = resp["channel"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&channel_id);
     let ts = resp["ts"].as_str().unwrap_or_default();
     let workspace = client.workspace_url().await;
     Ok(json!({
-        "channelId": resp["channel"].as_str().unwrap_or(&channel_id),
+        "channelId": actual_channel,
         "ts": ts,
-        "permalink": normalize::format_permalink(workspace.as_deref(), &channel_id, ts),
+        "permalink": normalize::format_message_permalink(workspace.as_deref(), actual_channel, ts, thread_ts),
     }))
 }
 
@@ -205,21 +281,17 @@ pub async fn update_message(
     client: &SlackClient,
     map: &Map<String, Value>,
 ) -> Result<Value, Failure> {
-    let channel_id = client.resolve_channel(req_str(map, "channel")?).await?;
+    let channel = req_str(map, "channel")?;
     let ts = req_str(map, "ts")?;
-    let text = req_str(map, "text")?;
+    let text = req_text(map, "text")?;
+    let blocks = opt_blocks(map, false)?;
+    let channel_id = client.resolve_channel(channel).await?;
     let mut params = vec![
         ("channel", channel_id.clone()),
         ("ts", ts.to_string()),
         ("text", text.to_string()),
     ];
-    if let Some(blocks) = map.get("blocks") {
-        if !blocks.is_array() {
-            return Err(Failure::new(
-                "INVALID_INPUT",
-                "Field 'blocks' must be a JSON array.",
-            ));
-        }
+    if let Some(blocks) = blocks {
         params.push(("blocks", blocks.to_string()));
     }
     let resp = client.call_form("chat.update", &params).await?;
@@ -234,8 +306,9 @@ pub async fn delete_message(
     client: &SlackClient,
     map: &Map<String, Value>,
 ) -> Result<Value, Failure> {
-    let channel_id = client.resolve_channel(req_str(map, "channel")?).await?;
+    let channel = req_str(map, "channel")?;
     let ts = req_str(map, "ts")?;
+    let channel_id = client.resolve_channel(channel).await?;
     client
         .call_form(
             "chat.delete",
@@ -253,15 +326,16 @@ pub async fn add_reaction(
     client: &SlackClient,
     map: &Map<String, Value>,
 ) -> Result<Value, Failure> {
-    let channel_id = client.resolve_channel(req_str(map, "channel")?).await?;
+    let channel = req_str(map, "channel")?;
     let ts = req_str(map, "ts")?;
-    let emoji = req_str(map, "emoji")?.trim_matches(':');
+    let emoji = req_str(map, "emoji")?.trim_matches(|c: char| c == ':' || c.is_whitespace());
     if emoji.is_empty() {
         return Err(Failure::new(
             "INVALID_INPUT",
             "Field 'emoji' must not be empty.",
         ));
     }
+    let channel_id = client.resolve_channel(channel).await?;
     client
         .call_form(
             "reactions.add",
@@ -279,15 +353,16 @@ pub async fn remove_reaction(
     client: &SlackClient,
     map: &Map<String, Value>,
 ) -> Result<Value, Failure> {
-    let channel_id = client.resolve_channel(req_str(map, "channel")?).await?;
+    let channel = req_str(map, "channel")?;
     let ts = req_str(map, "ts")?;
-    let emoji = req_str(map, "emoji")?.trim_matches(':');
+    let emoji = req_str(map, "emoji")?.trim_matches(|c: char| c == ':' || c.is_whitespace());
     if emoji.is_empty() {
         return Err(Failure::new(
             "INVALID_INPUT",
             "Field 'emoji' must not be empty.",
         ));
     }
+    let channel_id = client.resolve_channel(channel).await?;
     client
         .call_form(
             "reactions.remove",
@@ -302,8 +377,9 @@ pub async fn remove_reaction(
 }
 
 pub async fn mark_read(client: &SlackClient, map: &Map<String, Value>) -> Result<Value, Failure> {
-    let channel_id = client.resolve_channel(req_str(map, "channel")?).await?;
+    let channel = req_str(map, "channel")?;
     let ts = req_str(map, "ts")?;
+    let channel_id = client.resolve_channel(channel).await?;
     client
         .call_form(
             "conversations.mark",
@@ -331,9 +407,12 @@ pub async fn open_dm(client: &SlackClient, map: &Map<String, Value>) -> Result<V
         let id = entry
             .as_str()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| client::is_user_id(s))
             .ok_or_else(|| {
-                Failure::new("INVALID_INPUT", "Each user ID must be a non-empty string.")
+                Failure::new(
+                    "INVALID_INPUT",
+                    "Each entry in 'users' must be a valid Slack user ID (U... or W...).",
+                )
             })?;
         ids.push(id.to_string());
     }
@@ -342,16 +421,11 @@ pub async fn open_dm(client: &SlackClient, map: &Map<String, Value>) -> Result<V
 }
 
 fn resolve_draft_blocks(map: &Map<String, Value>) -> Result<Value, Failure> {
-    if let Some(blocks) = map.get("blocks") {
-        if !blocks.is_array() || blocks.as_array().is_some_and(Vec::is_empty) {
-            return Err(Failure::new(
-                "INVALID_INPUT",
-                "Field 'blocks' must be a non-empty JSON array.",
-            ));
-        }
+    let text = opt_text(map, "text")?;
+    if let Some(blocks) = opt_blocks(map, true)? {
         return Ok(blocks.clone());
     }
-    let text = opt_str(map, "text")?.ok_or_else(|| {
+    let text = text.ok_or_else(|| {
         Failure::new(
             "INVALID_INPUT",
             "Provide either 'text' or 'blocks' for a Slack draft.",
@@ -364,12 +438,33 @@ async fn find_existing_draft(
     client: &SlackClient,
     draft_id: &str,
 ) -> Result<Option<Value>, Failure> {
-    let resp = client
-        .call_form("drafts.list", &[("limit", "100".into())])
-        .await?;
-    Ok(resp["drafts"].as_array().and_then(|list| {
-        list.iter()
-            .find(|d| d["id"].as_str() == Some(draft_id))
-            .cloned()
-    }))
+    let mut cursor = String::new();
+    for _ in 0..MAX_DRAFTS_PAGES {
+        let mut params = vec![("limit", "100".to_string())];
+        if !cursor.is_empty() {
+            params.push(("cursor", cursor.clone()));
+        }
+        let resp = client.call_form("drafts.list", &params).await?;
+        if let Some(found) = resp["drafts"].as_array().and_then(|list| {
+            list.iter()
+                .filter(|d| d["is_deleted"].as_bool() != Some(true))
+                .filter(|d| d["is_sent"].as_bool() != Some(true))
+                .find(|d| d["id"].as_str() == Some(draft_id))
+                .cloned()
+        }) {
+            return Ok(Some(found));
+        }
+        match extract_drafts_next_cursor(&resp) {
+            Some(next) if next != cursor => cursor = next.to_string(),
+            _ => break,
+        }
+    }
+    Ok(None)
+}
+
+fn extract_drafts_next_cursor(resp: &Value) -> Option<&str> {
+    resp["response_metadata"]["next_cursor"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| resp["next_cursor"].as_str().filter(|s| !s.is_empty()))
 }

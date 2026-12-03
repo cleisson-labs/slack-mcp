@@ -1,5 +1,10 @@
-use std::{env, path::PathBuf, time::Duration};
-use url::Url;
+use std::{
+    env, fmt,
+    net::{Ipv4Addr, Ipv6Addr},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use url::{Host, Url};
 
 use crate::error::Failure;
 
@@ -8,7 +13,7 @@ const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const MIN_TIMEOUT_SECS: u64 = 5;
 const MAX_TIMEOUT_SECS: u64 = 600;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     pub credentials_file: PathBuf,
     pub env_xoxc: Option<String>,
@@ -18,11 +23,39 @@ pub struct Config {
     pub log: bool,
 }
 
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("credentials_file", &self.credentials_file)
+            .field("env_xoxc", &self.env_xoxc.as_ref().map(|_| "<redacted>"))
+            .field("env_xoxd", &self.env_xoxd.as_ref().map(|_| "<redacted>"))
+            .field("api_base", &self.api_base)
+            .field("request_timeout", &self.request_timeout)
+            .field("log", &self.log)
+            .finish()
+    }
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, Failure> {
-        let credentials_file = match env_non_empty("SLACK_MCP_CREDENTIALS_FILE") {
-            Some(path) => PathBuf::from(path),
-            None => default_credentials_file()?,
+        Self::from_env_with_credentials_file(None)
+    }
+
+    pub fn from_env_with_credentials_file(
+        credentials_file_override: Option<PathBuf>,
+    ) -> Result<Self, Failure> {
+        let env_xoxc = env_non_empty("SLACK_MCP_XOXC_TOKEN");
+        let env_xoxd = env_non_empty("SLACK_MCP_XOXD_TOKEN");
+        let credentials_file = match credentials_file_override {
+            Some(path) => path,
+            None => match env_non_empty("SLACK_MCP_CREDENTIALS_FILE") {
+                Some(path) => PathBuf::from(path),
+                None => match default_credentials_file() {
+                    Ok(path) => path,
+                    Err(_) if env_xoxc.is_some() && env_xoxd.is_some() => PathBuf::new(),
+                    Err(err) => return Err(err),
+                },
+            },
         };
         let api_base = match env_non_empty("SLACK_MCP_API_BASE") {
             Some(raw) => validate_api_base(&raw)?,
@@ -34,8 +67,8 @@ impl Config {
         };
         Ok(Self {
             credentials_file,
-            env_xoxc: env_non_empty("SLACK_MCP_XOXC_TOKEN"),
-            env_xoxd: env_non_empty("SLACK_MCP_XOXD_TOKEN"),
+            env_xoxc,
+            env_xoxd,
             api_base,
             request_timeout: Duration::from_secs(timeout_secs),
             log: env_flag("SLACK_MCP_LOG"),
@@ -55,6 +88,12 @@ impl Config {
 }
 
 pub fn default_credentials_file() -> Result<PathBuf, Failure> {
+    if !cfg!(target_os = "macos")
+        && let Some(xdg) = env_non_empty("XDG_CONFIG_HOME")
+        && Path::new(&xdg).is_absolute()
+    {
+        return Ok(PathBuf::from(xdg).join("slack-mcp").join("credentials.env"));
+    }
     let home = env_non_empty("HOME")
         .or_else(|| env_non_empty("USERPROFILE"))
         .ok_or_else(|| {
@@ -65,12 +104,46 @@ pub fn default_credentials_file() -> Result<PathBuf, Failure> {
         })?;
     let base = if cfg!(target_os = "macos") {
         PathBuf::from(home).join("Library/Application Support/slack-mcp")
-    } else if let Some(xdg) = env_non_empty("XDG_CONFIG_HOME") {
-        PathBuf::from(xdg).join("slack-mcp")
     } else {
         PathBuf::from(home).join(".config/slack-mcp")
     };
     Ok(base.join("credentials.env"))
+}
+
+pub(crate) fn is_valid_slack_https_origin(parsed: &Url) -> bool {
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return false;
+    }
+    let Some(Host::Domain(raw_host)) = parsed.host() else {
+        return false;
+    };
+    let host = raw_host.to_ascii_lowercase();
+    if host == "slack.com" {
+        return true;
+    }
+    if host.len() > 253 {
+        return false;
+    }
+    let Some(prefix) = host.strip_suffix(".slack.com") else {
+        return false;
+    };
+    !prefix.is_empty() && prefix.split('.').all(is_valid_dns_label)
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
+        return false;
+    }
+    bytes[0].is_ascii_alphanumeric()
+        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
 }
 
 pub fn validate_api_base(raw: &str) -> Result<String, Failure> {
@@ -91,11 +164,17 @@ pub fn validate_api_base(raw: &str) -> Result<String, Failure> {
             "SLACK_MCP_API_BASE must be a bare origin without path, query, or credentials.",
         ));
     }
-    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-    let allowed = match parsed.scheme() {
-        "https" => host == "slack.com" || host.ends_with(".slack.com"),
-        "http" => matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1"),
-        _ => false,
+    let allowed = if is_valid_slack_https_origin(&parsed) {
+        true
+    } else if parsed.scheme() == "http" {
+        match parsed.host() {
+            Some(Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
+            Some(Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
+            Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+            None => false,
+        }
+    } else {
+        false
     };
     if !allowed {
         return Err(Failure::new(

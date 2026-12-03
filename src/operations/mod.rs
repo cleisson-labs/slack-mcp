@@ -1,6 +1,11 @@
 mod read;
 mod write;
 
+use std::{
+    collections::{HashMap, HashSet},
+    sync::OnceLock,
+};
+
 use rmcp::model::{Tool, ToolAnnotations};
 use serde_json::{Map, Value, json};
 
@@ -9,8 +14,10 @@ use crate::{client::SlackClient, error::Failure};
 #[derive(Clone, Copy)]
 enum Mode {
     ReadOnly,
-    Write,
-    Destructive,
+    WriteAdditive,
+    WriteIdempotent,
+    WriteOverwrite,
+    DestructiveIdempotent,
 }
 
 struct ToolSpec {
@@ -271,7 +278,7 @@ const SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "slack_create_draft",
         description: "Create a native Slack message draft in a channel, DM, or thread so the user can review and send it from Slack's composer or Drafts & Sent.",
-        mode: Mode::Write,
+        mode: Mode::WriteAdditive,
         schema: || {
             obj(
                 json!({
@@ -289,7 +296,7 @@ const SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "slack_update_draft",
         description: "Update an existing native Slack draft by draftId. Automatically fetches current lastUpdatedTs and destination if omitted.",
-        mode: Mode::Write,
+        mode: Mode::WriteOverwrite,
         schema: || {
             obj(
                 json!({
@@ -308,7 +315,7 @@ const SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "slack_delete_draft",
         description: "Delete an existing native Slack draft by draftId. Automatically fetches current lastUpdatedTs if omitted.",
-        mode: Mode::Destructive,
+        mode: Mode::DestructiveIdempotent,
         schema: || {
             obj(
                 json!({
@@ -322,7 +329,7 @@ const SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "slack_send_message",
         description: "Send a message to a Slack channel, DM, or thread immediately.",
-        mode: Mode::Write,
+        mode: Mode::WriteAdditive,
         schema: || {
             obj(
                 json!({
@@ -340,7 +347,7 @@ const SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "slack_update_message",
         description: "Edit an existing Slack message by channel and ts.",
-        mode: Mode::Write,
+        mode: Mode::DestructiveIdempotent,
         schema: || {
             obj(
                 json!({
@@ -356,7 +363,7 @@ const SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "slack_delete_message",
         description: "Delete a Slack message by channel and ts.",
-        mode: Mode::Destructive,
+        mode: Mode::DestructiveIdempotent,
         schema: || {
             obj(
                 json!({
@@ -370,7 +377,7 @@ const SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "slack_add_reaction",
         description: "Add an emoji reaction to a Slack message (emoji name with or without colons).",
-        mode: Mode::Write,
+        mode: Mode::WriteIdempotent,
         schema: || {
             obj(
                 json!({
@@ -385,7 +392,7 @@ const SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "slack_remove_reaction",
         description: "Remove an emoji reaction from a Slack message.",
-        mode: Mode::Write,
+        mode: Mode::DestructiveIdempotent,
         schema: || {
             obj(
                 json!({
@@ -400,7 +407,7 @@ const SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "slack_mark_read",
         description: "Mark a Slack channel or DM as read up to the specified message ts.",
-        mode: Mode::Write,
+        mode: Mode::WriteIdempotent,
         schema: || {
             obj(
                 json!({
@@ -414,7 +421,7 @@ const SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "slack_open_dm",
         description: "Open or resolve a direct message (or group DM) channel ID for one or more user IDs.",
-        mode: Mode::Write,
+        mode: Mode::WriteIdempotent,
         schema: || {
             obj(
                 json!({
@@ -442,15 +449,25 @@ pub fn tools() -> Vec<Tool> {
                     .destructive(false)
                     .idempotent(true)
                     .open_world(true),
-                Mode::Write => ToolAnnotations::new()
+                Mode::WriteAdditive => ToolAnnotations::new()
                     .read_only(false)
                     .destructive(false)
                     .idempotent(false)
                     .open_world(true),
-                Mode::Destructive => ToolAnnotations::new()
+                Mode::WriteIdempotent => ToolAnnotations::new()
+                    .read_only(false)
+                    .destructive(false)
+                    .idempotent(true)
+                    .open_world(true),
+                Mode::WriteOverwrite => ToolAnnotations::new()
                     .read_only(false)
                     .destructive(true)
                     .idempotent(false)
+                    .open_world(true),
+                Mode::DestructiveIdempotent => ToolAnnotations::new()
+                    .read_only(false)
+                    .destructive(true)
+                    .idempotent(true)
                     .open_world(true),
             };
             Tool::new(spec.name, spec.description, schema).with_annotations(annotations)
@@ -458,10 +475,40 @@ pub fn tools() -> Vec<Tool> {
         .collect()
 }
 
+fn allowed_fields() -> &'static HashMap<&'static str, HashSet<String>> {
+    static FIELDS: OnceLock<HashMap<&'static str, HashSet<String>>> = OnceLock::new();
+    FIELDS.get_or_init(|| {
+        SPECS
+            .iter()
+            .map(|spec| {
+                let keys = (spec.schema)()["properties"]
+                    .as_object()
+                    .map(|obj| obj.keys().cloned().collect())
+                    .unwrap_or_default();
+                (spec.name, keys)
+            })
+            .collect()
+    })
+}
+
 pub async fn execute(client: &SlackClient, name: &str, args: Value) -> Result<Value, Failure> {
     let map = args
         .as_object()
         .ok_or_else(|| Failure::new("INVALID_INPUT", "Tool arguments must be a JSON object."))?;
+    let Some(allowed) = allowed_fields().get(name) else {
+        return Err(Failure::new(
+            "UNKNOWN_TOOL",
+            &format!("Unknown Slack MCP tool: {name}."),
+        ));
+    };
+    for key in map.keys() {
+        if !allowed.contains(key) {
+            return Err(Failure::new(
+                "INVALID_INPUT",
+                &format!("Unknown field '{key}' for tool '{name}'."),
+            ));
+        }
+    }
     match name {
         "slack_list_channels" => read::list_channels(client, map).await,
         "slack_find_channel" => read::find_channel(client, map).await,
@@ -565,6 +612,146 @@ pub(crate) fn opt_u64(
                 ));
             }
             Ok(n)
+        }
+    }
+}
+
+pub(crate) fn req_text<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a str, Failure> {
+    map.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            Failure::new(
+                "INVALID_INPUT",
+                &format!("Field '{key}' must be a non-empty string."),
+            )
+        })
+}
+
+pub(crate) fn opt_text<'a>(
+    map: &'a Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a str>, Failure> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok((!s.trim().is_empty()).then_some(s.as_str())),
+        Some(_) => Err(Failure::new(
+            "INVALID_INPUT",
+            &format!("Field '{key}' must be a string."),
+        )),
+    }
+}
+
+pub(crate) fn opt_bool_explicit(
+    map: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<bool>, Failure> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(Failure::new(
+            "INVALID_INPUT",
+            &format!("Field '{key}' must be a boolean."),
+        )),
+    }
+}
+
+pub(crate) fn opt_u64_positive(
+    map: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<u64>, Failure> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_u64().filter(|&n| n >= 1).map(Some).ok_or_else(|| {
+            Failure::new(
+                "INVALID_INPUT",
+                &format!("Field '{key}' must be a positive integer."),
+            )
+        }),
+    }
+}
+
+pub(crate) fn opt_enum<'a>(
+    map: &'a Map<String, Value>,
+    key: &str,
+    allowed: &[&str],
+    default: &'a str,
+) -> Result<&'a str, Failure> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::String(s)) if allowed.contains(&s.as_str()) => Ok(s.as_str()),
+        Some(_) => Err(Failure::new(
+            "INVALID_INPUT",
+            &format!("Field '{key}' must be one of: {}.", allowed.join(", ")),
+        )),
+    }
+}
+
+pub(crate) fn opt_date_ymd<'a>(
+    map: &'a Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a str>, Failure> {
+    let Some(raw) = opt_str(map, key)? else {
+        return Ok(None);
+    };
+    if is_valid_ymd(raw) {
+        Ok(Some(raw))
+    } else {
+        Err(Failure::new(
+            "INVALID_INPUT",
+            &format!("Field '{key}' must be a valid YYYY-MM-DD date."),
+        ))
+    }
+}
+
+fn is_valid_ymd(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let Ok(year) = value[0..4].parse::<u32>() else {
+        return false;
+    };
+    let Ok(month) = value[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(day) = value[8..10].parse::<u32>() else {
+        return false;
+    };
+    if year < 1970 || !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    day <= max_day
+}
+
+pub(crate) fn opt_blocks(
+    map: &Map<String, Value>,
+    require_non_empty: bool,
+) -> Result<Option<&Value>, Failure> {
+    match map.get("blocks") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let Some(arr) = value.as_array() else {
+                return Err(Failure::new(
+                    "INVALID_INPUT",
+                    "Field 'blocks' must be a JSON array.",
+                ));
+            };
+            if require_non_empty && arr.is_empty() {
+                return Err(Failure::new(
+                    "INVALID_INPUT",
+                    "Field 'blocks' must be a non-empty JSON array.",
+                ));
+            }
+            Ok(Some(value))
         }
     }
 }

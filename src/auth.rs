@@ -1,8 +1,10 @@
 use std::{
-    fmt, fs,
-    io::{self, BufRead, IsTerminal, Write},
+    env, fmt, fs,
+    io::{self, BufRead, IsTerminal, Read, Write},
     path::Path,
 };
+
+const MAX_CREDENTIAL_FILE_BYTES: u64 = 64 * 1024;
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -139,36 +141,31 @@ pub fn load_credentials(config: &Config) -> Result<(Credentials, &'static str), 
             "Set both SLACK_MCP_XOXC_TOKEN and SLACK_MCP_XOXD_TOKEN in the environment, or unset both to use the saved credentials file.",
         )),
         (None, None) => {
-            if !config.credentials_file.exists() {
+            if config.credentials_file.as_os_str().is_empty() {
                 return Err(Failure::new(
                     "AUTH_REQUIRED",
                     "Slack session credentials are not configured. Run `slack-mcp auth login` or `slack-mcp auth import <path>` locally.",
                 ));
             }
-            let text = fs::read_to_string(&config.credentials_file).map_err(|_| {
-                Failure::new(
-                    "AUTH_INVALID",
-                    "Could not read the saved Slack credentials file.",
-                )
-            })?;
+            let text = read_private_credentials_file(&config.credentials_file)?;
             Ok((parse_env_credentials(&text, false)?, "credentials-file"))
         }
     }
 }
 
 pub fn save_credentials(path: &Path, creds: &Credentials) -> Result<(), Failure> {
-    let parent = path
+    let creds = validate_credentials(&creds.xoxc, &creds.xoxd)?;
+    let raw_parent = path
         .parent()
         .ok_or_else(|| Failure::new("CONFIG_ERROR", "Credentials path has no parent directory."))?;
-    fs::create_dir_all(parent).map_err(|_| {
-        Failure::new(
-            "CONFIG_ERROR",
-            "Could not create the Slack credentials directory.",
-        )
-    })?;
-    set_dir_mode_0700(parent)?;
+    let dir = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        ensure_private_parent_dir(raw_parent)?;
+        raw_parent
+    };
 
-    let temp_path = parent.join(format!(".credentials.{}.tmp", Uuid::new_v4()));
+    let temp_path = dir.join(format!(".credentials.{}.tmp", Uuid::new_v4()));
     let content = format!(
         "SLACK_MCP_XOXC_TOKEN={}\nSLACK_MCP_XOXD_TOKEN={}\n",
         creds.xoxc, creds.xoxd
@@ -185,16 +182,14 @@ pub fn save_credentials(path: &Path, creds: &Credentials) -> Result<(), Failure>
 }
 
 pub fn clear_credentials(path: &Path) -> Result<bool, Failure> {
-    if !path.exists() {
-        return Ok(false);
-    }
-    fs::remove_file(path).map_err(|_| {
-        Failure::new(
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(Failure::new(
             "CONFIG_ERROR",
             "Could not remove the saved Slack credentials file.",
-        )
-    })?;
-    Ok(true)
+        )),
+    }
 }
 
 pub fn local_status(config: &Config) -> Result<Value, Failure> {
@@ -226,8 +221,9 @@ pub fn recover(mut error: Failure, config: &Config) -> Failure {
         };
         error.authentication = Some(Authentication::unverified(state));
         let mut command = vec!["slack-mcp".to_string()];
-        if let Ok(default) = crate::config::default_credentials_file()
-            && config.credentials_file != default
+        if !config.credentials_file.as_os_str().is_empty()
+            && crate::config::default_credentials_file().ok().as_ref()
+                != Some(&config.credentials_file)
         {
             command.push("--credentials-file".into());
             command.push(config.credentials_file.display().to_string());
@@ -294,6 +290,184 @@ fn has_control_or_space(value: &str) -> bool {
     value
         .chars()
         .any(|c| c.is_whitespace() || c.is_control() || c == ';')
+}
+
+fn read_private_credentials_file(path: &Path) -> Result<String, Failure> {
+    let link_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(Failure::new(
+                "AUTH_REQUIRED",
+                "Slack session credentials are not configured. Run `slack-mcp auth login` or `slack-mcp auth import <path>` locally.",
+            ));
+        }
+        Err(_) => {
+            return Err(Failure::new(
+                "AUTH_INVALID",
+                "Could not read the saved Slack credentials file.",
+            ));
+        }
+    };
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return Err(Failure::new(
+            "AUTH_INVALID",
+            "Saved Slack credentials path must be a private regular file.",
+        ));
+    }
+    check_private_file_mode(&link_meta)?;
+
+    let file = fs::File::open(path).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            Failure::new(
+                "AUTH_REQUIRED",
+                "Slack session credentials are not configured. Run `slack-mcp auth login` or `slack-mcp auth import <path>` locally.",
+            )
+        } else {
+            Failure::new(
+                "AUTH_INVALID",
+                "Could not read the saved Slack credentials file.",
+            )
+        }
+    })?;
+    let file_meta = file.metadata().map_err(|_| {
+        Failure::new(
+            "AUTH_INVALID",
+            "Could not inspect the saved Slack credentials file.",
+        )
+    })?;
+    if !file_meta.is_file() {
+        return Err(Failure::new(
+            "AUTH_INVALID",
+            "Saved Slack credentials path must be a private regular file.",
+        ));
+    }
+    check_private_file_mode(&file_meta)?;
+
+    let mut buf = Vec::new();
+    file.take(MAX_CREDENTIAL_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| {
+            Failure::new(
+                "AUTH_INVALID",
+                "Could not read the saved Slack credentials file.",
+            )
+        })?;
+    if buf.len() as u64 > MAX_CREDENTIAL_FILE_BYTES {
+        return Err(Failure::new(
+            "AUTH_INVALID",
+            "Saved Slack credentials file exceeds the maximum allowed size.",
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| {
+        Failure::new(
+            "AUTH_INVALID",
+            "Saved Slack credentials file is not valid UTF-8.",
+        )
+    })
+}
+
+fn ensure_private_parent_dir(parent: &Path) -> Result<(), Failure> {
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(Failure::new(
+                    "CONFIG_ERROR",
+                    "Slack credentials directory must be a non-symlink directory.",
+                ));
+            }
+            if is_shared_or_root_dir(parent, &meta) {
+                return Err(Failure::new(
+                    "CONFIG_ERROR",
+                    "Refusing to store credentials directly inside a shared or root directory.",
+                ));
+            }
+            if !is_home_or_current_dir(parent) {
+                set_dir_mode_0700(parent)?;
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if let Some(grandparent) = parent.parent()
+                && !grandparent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(grandparent).map_err(|_| {
+                    Failure::new(
+                        "CONFIG_ERROR",
+                        "Could not create the Slack credentials directory.",
+                    )
+                })?;
+            }
+            create_private_dir(parent)
+        }
+        Err(_) => Err(Failure::new(
+            "CONFIG_ERROR",
+            "Could not inspect the Slack credentials directory.",
+        )),
+    }
+}
+
+fn is_home_or_current_dir(path: &Path) -> bool {
+    if path == Path::new(".") {
+        return true;
+    }
+    for var in ["HOME", "USERPROFILE"] {
+        if let Ok(home) = env::var(var)
+            && !home.trim().is_empty()
+            && Path::new(home.trim()) == path
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn check_private_file_mode(meta: &fs::Metadata) -> Result<(), Failure> {
+    use std::os::unix::fs::PermissionsExt;
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(Failure::new(
+            "AUTH_INVALID",
+            "Saved Slack credentials file must have mode 0600 (not accessible to group or others).",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_private_file_mode(_meta: &fs::Metadata) -> Result<(), Failure> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_shared_or_root_dir(path: &Path, meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path == Path::new("/") || (meta.permissions().mode() & 0o1000 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_shared_or_root_dir(path: &Path, _meta: &fs::Metadata) -> bool {
+    path.parent().is_none()
+}
+
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> Result<(), Failure> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(path).map_err(|_| {
+        Failure::new(
+            "CONFIG_ERROR",
+            "Could not create the Slack credentials directory.",
+        )
+    })
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> Result<(), Failure> {
+    fs::create_dir(path).map_err(|_| {
+        Failure::new(
+            "CONFIG_ERROR",
+            "Could not create the Slack credentials directory.",
+        )
+    })
 }
 
 #[cfg(unix)]
