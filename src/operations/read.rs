@@ -1,7 +1,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::{
-    client::SlackClient,
+    client::{self, SlackClient},
     error::Failure,
     normalize::{self, parse_slack_link},
     operations::{opt_bool, opt_date_ymd, opt_enum, opt_max_chars, opt_str, opt_u64, req_str},
@@ -52,36 +52,42 @@ pub async fn find_channel(
     client: &SlackClient,
     map: &Map<String, Value>,
 ) -> Result<Value, Failure> {
-    let needle = req_str(map, "query")?.to_ascii_lowercase();
+    let needle = req_str(map, "query")?.to_lowercase();
+    let name_needle = needle.strip_prefix('#').unwrap_or(&needle);
+    let user_needle = needle.strip_prefix('@').unwrap_or(&needle);
     let limit = opt_u64(map, "limit", 25, 1, 100)? as usize;
-    let channels = client.joined_channels_cached().await?;
+    let (channels, truncated) = client.joined_channels_with_meta().await?;
     let users = client.user_names_best_effort().await;
     let matches: Vec<Value> = channels
         .iter()
         .filter(|ch| {
-            let name = ch["name"].as_str().unwrap_or_default().to_ascii_lowercase();
+            let name = ch["name"].as_str().unwrap_or_default().to_lowercase();
             let topic = ch["topic"]["value"]
                 .as_str()
                 .unwrap_or_default()
-                .to_ascii_lowercase();
+                .to_lowercase();
             let purpose = ch["purpose"]["value"]
                 .as_str()
                 .unwrap_or_default()
-                .to_ascii_lowercase();
+                .to_lowercase();
             let dm_user = ch["user"]
                 .as_str()
                 .and_then(|id| users.get(id))
-                .map(|u| u.to_ascii_lowercase())
+                .map(|u| u.to_lowercase())
                 .unwrap_or_default();
-            name.contains(&needle)
+            (!name_needle.is_empty() && name.contains(name_needle))
                 || topic.contains(&needle)
                 || purpose.contains(&needle)
-                || dm_user.contains(&needle)
+                || (!user_needle.is_empty() && dm_user.contains(user_needle))
         })
         .take(limit)
         .map(|c| normalize::normalize_channel(c, &users))
         .collect();
-    Ok(json!({ "count": matches.len(), "channels": matches }))
+    let mut out = json!({ "count": matches.len(), "channels": matches });
+    if truncated {
+        out["truncated"] = json!(true);
+    }
+    Ok(out)
 }
 
 pub async fn get_channel_info(
@@ -258,23 +264,20 @@ pub async fn open_link(client: &SlackClient, map: &Map<String, Value>) -> Result
     )
     .await?;
     if include_thread {
-        let root_ts = link
-            .thread_ts
-            .as_deref()
-            .or_else(|| result["message"]["threadTs"].as_str())
-            .unwrap_or(&link.ts);
-        let thread = get_thread(
-            client,
-            json!({
-                "channel": link.channel_id,
-                "threadTs": root_ts,
-                "maxContentChars": max_chars,
-            })
-            .as_object()
-            .unwrap(),
-        )
-        .await?;
+        let root_ts = result["message"]["threadTs"]
+            .as_str()
+            .unwrap_or(&link.ts)
+            .to_string();
+        let mut thread_args = Map::new();
+        thread_args.insert("channel".into(), json!(link.channel_id));
+        thread_args.insert("threadTs".into(), json!(root_ts));
+        if let Some(limit) = max_chars {
+            thread_args.insert("maxContentChars".into(), json!(limit));
+        }
+        let thread = get_thread(client, &thread_args).await?;
         result["thread"] = thread["messages"].clone();
+        result["threadHasMore"] = thread["hasMore"].clone();
+        result["threadNextCursor"] = thread["nextCursor"].clone();
     }
     Ok(result)
 }
@@ -286,10 +289,10 @@ async fn fetch_single_message(
     thread_ts: Option<&str>,
     max_chars: Option<usize>,
 ) -> Result<Value, Failure> {
-    let users = client.user_names_best_effort().await;
-    let workspace = client.workspace_url().await;
+    let mut found: Option<Value> = None;
+
     if let Some(root) = thread_ts {
-        let resp = client
+        match client
             .call_form(
                 "conversations.replies",
                 &[
@@ -301,38 +304,68 @@ async fn fetch_single_message(
                     ("limit", "10".into()),
                 ],
             )
-            .await?;
-        if let Some(msg) = resp["messages"]
-            .as_array()
-            .and_then(|list| list.iter().find(|m| m["ts"].as_str() == Some(ts)))
+            .await
         {
-            return Ok(json!({
-                "message": normalize::normalize_message(msg, Some(channel_id), &users, workspace.as_deref(), max_chars)
-            }));
+            Ok(resp) => {
+                found = resp["messages"]
+                    .as_array()
+                    .and_then(|list| list.iter().find(|m| m["ts"].as_str() == Some(ts)))
+                    .cloned();
+            }
+            Err(err) if err.code == "NOT_FOUND" => {}
+            Err(err) => return Err(err),
         }
     }
-    let resp = client
-        .call_form(
-            "conversations.history",
-            &[
-                ("channel", channel_id.to_string()),
-                ("oldest", ts.to_string()),
-                ("latest", ts.to_string()),
-                ("inclusive", "true".into()),
-                ("limit", "5".into()),
-            ],
-        )
-        .await?;
-    let msg = resp["messages"]
-        .as_array()
-        .and_then(|list| {
-            list.iter()
-                .find(|m| m["ts"].as_str() == Some(ts))
-                .or_else(|| list.first())
-        })
+
+    if found.is_none() {
+        let resp = client
+            .call_form(
+                "conversations.history",
+                &[
+                    ("channel", channel_id.to_string()),
+                    ("oldest", ts.to_string()),
+                    ("latest", ts.to_string()),
+                    ("inclusive", "true".into()),
+                    ("limit", "5".into()),
+                ],
+            )
+            .await?;
+        found = resp["messages"]
+            .as_array()
+            .and_then(|list| list.iter().find(|m| m["ts"].as_str() == Some(ts)))
+            .cloned();
+    }
+
+    if found.is_none() && thread_ts.is_none() {
+        match client
+            .call_form(
+                "conversations.replies",
+                &[
+                    ("channel", channel_id.to_string()),
+                    ("ts", ts.to_string()),
+                    ("inclusive", "true".into()),
+                    ("limit", "1".into()),
+                ],
+            )
+            .await
+        {
+            Ok(resp) => {
+                found = resp["messages"]
+                    .as_array()
+                    .and_then(|list| list.iter().find(|m| m["ts"].as_str() == Some(ts)))
+                    .cloned();
+            }
+            Err(err) if err.code == "NOT_FOUND" => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    let msg = found
         .ok_or_else(|| Failure::new("NOT_FOUND", "Referenced Slack message was not found."))?;
+    let users = client.user_names_best_effort().await;
+    let workspace = client.workspace_url().await;
     Ok(json!({
-        "message": normalize::normalize_message(msg, Some(channel_id), &users, workspace.as_deref(), max_chars)
+        "message": normalize::normalize_message(&msg, Some(channel_id), &users, workspace.as_deref(), max_chars)
     }))
 }
 
@@ -351,24 +384,32 @@ pub async fn search_messages(
     let page = opt_u64(map, "page", 1, 1, 100)?;
     let max_chars = opt_max_chars(map)?;
     if let Some(channel) = channel {
-        let cleaned = channel.trim_start_matches('#').trim();
-        if cleaned.is_empty() || cleaned.chars().any(char::is_whitespace) {
+        let trimmed = channel.trim_start_matches(['#', '@']).trim();
+        if trimmed.is_empty() || channel.chars().any(char::is_whitespace) {
             return Err(Failure::new(
                 "INVALID_INPUT",
                 "Field 'channel' must be a non-empty channel name or ID without whitespace.",
             ));
         }
-        query.push_str(&format!(" in:{cleaned}"));
+        let op = format_search_channel_operator(client, channel).await;
+        query.push_str(&format!(" in:{op}"));
     }
     if let Some(from) = from {
         let cleaned = from.trim_start_matches('@').trim();
-        if cleaned.is_empty() || cleaned.chars().any(char::is_whitespace) {
+        if cleaned.is_empty() || from.chars().any(char::is_whitespace) {
             return Err(Failure::new(
                 "INVALID_INPUT",
                 "Field 'from' must be a non-empty username or user ID without whitespace.",
             ));
         }
-        query.push_str(&format!(" from:{cleaned}"));
+        let op = if from.starts_with("<@") && from.ends_with('>') {
+            from.to_string()
+        } else if client::is_user_id(cleaned) {
+            format!("<@{cleaned}>")
+        } else {
+            format!("@{cleaned}")
+        };
+        query.push_str(&format!(" from:{op}"));
     }
     if let Some(after) = after {
         query.push_str(&format!(" after:{after}"));
@@ -460,14 +501,17 @@ pub async fn get_unread(client: &SlackClient, map: &Map<String, Value>) -> Resul
     let max_chars = opt_max_chars(map)?;
 
     let counts = client.call_form("client.counts", &[]).await?;
-    let users = client.user_names_best_effort().await;
-    let workspace = client.workspace_url().await;
     let mut unread = Vec::new();
     for (bucket, kind) in [("ims", "im"), ("mpims", "mpim"), ("channels", "channel")] {
         if let Some(items) = counts[bucket].as_array() {
             for item in items {
-                let has_unreads = item["has_unreads"].as_bool().unwrap_or(false);
-                let mentions = item["mention_count"].as_u64().unwrap_or(0);
+                let dm_count = item["dm_count"].as_u64().unwrap_or(0);
+                let has_unreads = item["has_unreads"].as_bool().unwrap_or(false) || dm_count > 0;
+                let mentions = item["mention_count"].as_u64().unwrap_or(if kind == "im" {
+                    dm_count
+                } else {
+                    0
+                });
                 if has_unreads || mentions > 0 {
                     unread.push(json!({
                         "channelId": item["id"].as_str().unwrap_or_default(),
@@ -482,7 +526,10 @@ pub async fn get_unread(client: &SlackClient, map: &Map<String, Value>) -> Resul
         }
     }
 
-    if include_messages {
+    let mut partial = false;
+    if include_messages && !unread.is_empty() {
+        let users = client.user_names_best_effort().await;
+        let workspace = client.workspace_url().await;
         for entry in unread.iter_mut().take(max_conversations) {
             let channel_id = entry["channelId"].as_str().unwrap_or_default().to_string();
             let last_read = entry["lastRead"].as_str().unwrap_or_default().to_string();
@@ -493,45 +540,66 @@ pub async fn get_unread(client: &SlackClient, map: &Map<String, Value>) -> Resul
             if !last_read.is_empty() {
                 params.push(("oldest", last_read));
             }
-            if let Ok(hist) = client.call_form("conversations.history", &params).await {
-                let msgs: Vec<Value> = hist["messages"]
-                    .as_array()
-                    .map(|list| {
-                        list.iter()
-                            .map(|m| {
-                                normalize::normalize_message(
-                                    m,
-                                    Some(&channel_id),
-                                    &users,
-                                    workspace.as_deref(),
-                                    max_chars,
-                                )
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                entry["unreadMessageCount"] = json!(msgs.len());
-                entry["messages"] = Value::Array(msgs);
+            match client.call_form("conversations.history", &params).await {
+                Ok(hist) => {
+                    let msgs: Vec<Value> = hist["messages"]
+                        .as_array()
+                        .map(|list| {
+                            list.iter()
+                                .map(|m| {
+                                    normalize::normalize_message(
+                                        m,
+                                        Some(&channel_id),
+                                        &users,
+                                        workspace.as_deref(),
+                                        max_chars,
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let next_cursor = hist["response_metadata"]["next_cursor"]
+                        .as_str()
+                        .filter(|s| !s.is_empty());
+                    entry["unreadMessageCount"] = json!(msgs.len());
+                    entry["hasMore"] = json!(hist["has_more"].as_bool().unwrap_or(false));
+                    if let Some(cursor) = next_cursor {
+                        entry["nextCursor"] = json!(cursor);
+                    }
+                    entry["messages"] = Value::Array(msgs);
+                }
+                Err(err) if err.code == "AUTH_REQUIRED" => return Err(err),
+                Err(err) if matches!(err.code.as_str(), "RATE_LIMITED" | "TIMEOUT") => {
+                    partial = true;
+                    break;
+                }
+                Err(_) => {
+                    partial = true;
+                }
             }
         }
     }
 
-    Ok(json!({
+    let mut out = json!({
         "unreadCount": unread.len(),
         "threadsHasUnreads": counts["threads"]["has_unreads"].as_bool().unwrap_or(false),
         "threadsMentionCount": counts["threads"]["mention_count"].as_u64().unwrap_or(0),
         "conversations": unread,
-    }))
+    });
+    if partial {
+        out["partial"] = json!(true);
+    }
+    Ok(out)
 }
 
 pub async fn search_users(
     client: &SlackClient,
     map: &Map<String, Value>,
 ) -> Result<Value, Failure> {
-    let needle = req_str(map, "query")?.to_ascii_lowercase();
+    let needle = req_str(map, "query")?.to_lowercase();
     let include_deactivated = opt_bool(map, "includeDeactivated", false)?;
     let limit = opt_u64(map, "limit", 20, 1, 100)? as usize;
-    let (users, _) = client.users_directory().await?;
+    let (users, _, truncated) = client.users_directory_with_meta().await?;
     let matches: Vec<Value> = users
         .iter()
         .filter(|u| include_deactivated || u["deleted"].as_bool() != Some(true))
@@ -548,12 +616,16 @@ pub async fn search_users(
             ]
             .into_iter()
             .flatten()
-            .any(|field| field.to_ascii_lowercase().contains(&needle))
+            .any(|field| field.to_lowercase().contains(&needle))
         })
         .take(limit)
         .map(normalize::normalize_user)
         .collect();
-    Ok(json!({ "count": matches.len(), "users": matches }))
+    let mut out = json!({ "count": matches.len(), "users": matches });
+    if truncated {
+        out["truncated"] = json!(true);
+    }
+    Ok(out)
 }
 
 pub async fn get_user(client: &SlackClient, map: &Map<String, Value>) -> Result<Value, Failure> {
@@ -647,4 +719,45 @@ pub async fn list_saved(client: &SlackClient, map: &Map<String, Value>) -> Resul
         "savedItems": items,
         "nextCursor": next_cursor,
     }))
+}
+
+async fn format_search_channel_operator(client: &SlackClient, raw: &str) -> String {
+    if (raw.starts_with("<#") || raw.starts_with("<@")) && raw.ends_with('>') {
+        return raw.to_string();
+    }
+    if let Some(handle) = raw.strip_prefix('@') {
+        return if client::is_user_id(handle) {
+            format!("<@{handle}>")
+        } else {
+            format!("@{handle}")
+        };
+    }
+    if client::is_user_id(raw) {
+        return format!("<@{raw}>");
+    }
+    if client::is_channel_id(raw) {
+        if raw.starts_with('D') {
+            if let Ok(channels) = client.joined_channels_cached().await
+                && let Some(peer) = channels.iter().find_map(|ch| {
+                    if ch["id"].as_str() == Some(raw) && ch["is_im"].as_bool() == Some(true) {
+                        ch["user"].as_str().filter(|s| !s.is_empty())
+                    } else {
+                        None
+                    }
+                })
+            {
+                return format!("<@{peer}>");
+            }
+            if let Ok(info) = client
+                .call_form("conversations.info", &[("channel", raw.to_string())])
+                .await
+                && let Some(peer) = info["channel"]["user"].as_str().filter(|s| !s.is_empty())
+            {
+                return format!("<@{peer}>");
+            }
+        }
+        return format!("<#{raw}>");
+    }
+    let cleaned = raw.trim_start_matches('#');
+    format!("#{cleaned}")
 }
