@@ -16,28 +16,36 @@ pub struct SlackLink {
 pub fn parse_slack_link(raw: &str) -> Result<SlackLink, Failure> {
     let url = Url::parse(raw.trim())
         .map_err(|_| Failure::new("INVALID_INPUT", "Link must be a valid Slack message URL."))?;
-    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-    if url.scheme() != "https" || (host != "slack.com" && !host.ends_with(".slack.com")) {
+    if !crate::config::is_valid_slack_https_origin(&url) {
         return Err(Failure::new(
             "INVALID_INPUT",
             "Link must use https://*.slack.com.",
         ));
     }
-    let segments: Vec<&str> = url
+    let mut segments: Vec<&str> = url
         .path_segments()
-        .map(|s| s.filter(|part| !part.is_empty()).collect())
+        .map(Iterator::collect)
         .unwrap_or_default();
-    if segments.len() < 3 || segments[0] != "archives" {
+    if segments.last() == Some(&"") {
+        segments.pop();
+    }
+    if segments.len() != 3 || segments[0] != "archives" {
         return Err(Failure::new(
             "INVALID_INPUT",
             "Slack message URL must match /archives/<channel_id>/p<timestamp>.",
         ));
     }
-    let channel_id = segments[1].to_string();
+    let channel_id = segments[1];
+    if !crate::client::is_channel_id(channel_id) {
+        return Err(Failure::new(
+            "INVALID_INPUT",
+            "Slack message URL must contain a valid channel ID.",
+        ));
+    }
     let p_part = segments[2]
         .strip_prefix('p')
         .ok_or_else(|| Failure::new("INVALID_INPUT", "Invalid Slack message timestamp segment."))?;
-    if p_part.len() < 10 || !p_part.chars().all(|c| c.is_ascii_digit()) {
+    if !(16..=17).contains(&p_part.len()) || !p_part.bytes().all(|b| b.is_ascii_digit()) {
         return Err(Failure::new(
             "INVALID_INPUT",
             "Invalid Slack message timestamp segment.",
@@ -47,15 +55,34 @@ pub fn parse_slack_link(raw: &str) -> Result<SlackLink, Failure> {
     let ts = format!("{}.{}", &p_part[..split], &p_part[split..]);
     let mut thread_ts = None;
     for (k, v) in url.query_pairs() {
-        if k == "thread_ts" && !v.is_empty() {
-            thread_ts = Some(v.into_owned());
+        if k == "thread_ts" {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                if !is_valid_slack_ts(trimmed) {
+                    return Err(Failure::new(
+                        "INVALID_INPUT",
+                        "Invalid Slack thread_ts query parameter.",
+                    ));
+                }
+                thread_ts = Some(trimmed.to_string());
+            }
         }
     }
     Ok(SlackLink {
-        channel_id,
+        channel_id: channel_id.to_string(),
         ts,
         thread_ts,
     })
+}
+
+pub(crate) fn is_valid_slack_ts(value: &str) -> bool {
+    let Some((secs, frac)) = value.split_once('.') else {
+        return false;
+    };
+    (9..=11).contains(&secs.len())
+        && (1..=6).contains(&frac.len())
+        && secs.bytes().all(|b| b.is_ascii_digit())
+        && frac.bytes().all(|b| b.is_ascii_digit())
 }
 
 pub fn format_permalink(workspace_url: Option<&str>, channel_id: &str, ts: &str) -> Option<String> {

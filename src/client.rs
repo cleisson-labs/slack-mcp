@@ -62,7 +62,8 @@ pub struct SlackClient {
 }
 
 impl SlackClient {
-    pub fn new(config: Config) -> Result<Self, Failure> {
+    pub fn new(mut config: Config) -> Result<Self, Failure> {
+        config.api_base = crate::config::validate_api_base(&config.api_base)?;
         let http = reqwest::Client::builder()
             .redirect(Policy::none())
             .timeout(config.request_timeout)
@@ -431,7 +432,7 @@ fn map_slack_error(method: &str, err_code: &str, payload: &Value) -> Failure {
     }
 }
 
-fn is_channel_id(value: &str) -> bool {
+pub(crate) fn is_channel_id(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() >= 9
         && matches!(bytes[0], b'C' | b'G' | b'D')
@@ -440,7 +441,7 @@ fn is_channel_id(value: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
-fn is_user_id(value: &str) -> bool {
+pub(crate) fn is_user_id(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() >= 9
         && matches!(bytes[0], b'U' | b'W')

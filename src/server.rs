@@ -74,12 +74,17 @@ impl SlackServer {
                 if name == "slack_get_me" {
                     return Ok(json!({ "profile": profile }));
                 }
+                let storage = if source == "environment" {
+                    "environment"
+                } else {
+                    "local-credentials-file-0600"
+                };
                 Ok(json!({
                     "authenticated": true,
                     "authentication": auth::Authentication::verified(),
                     "profile": profile,
                     "authSource": source,
-                    "credentialStorage": "local-credentials-file-0600",
+                    "credentialStorage": storage,
                 }))
             }
             _ => operations::execute(client, name, args).await,

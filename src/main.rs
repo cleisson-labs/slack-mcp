@@ -1,6 +1,6 @@
-use std::{fs, path::PathBuf, process::ExitCode};
+use std::{fs, path::PathBuf, process::ExitCode, time::Duration};
 
-use rmcp::ServiceExt;
+use rmcp::{ServiceExt, service::QuitReason};
 use serde_json::{Value, json};
 use slack_mcp::{
     auth,
@@ -20,9 +20,51 @@ slack-mcp auth logout         Remove the saved local credentials file.
 No action: MCP server over stdio (lazy initialization; no network or credentials needed for initialize/tools/list).
 Environment: SLACK_MCP_CREDENTIALS_FILE, SLACK_MCP_XOXC_TOKEN, SLACK_MCP_XOXD_TOKEN, SLACK_MCP_REQUEST_TIMEOUT_SECS, SLACK_MCP_LOG.";
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
-    let mut config = match Config::from_env() {
+fn main() -> ExitCode {
+    let mut credentials_file_override: Option<PathBuf> = None;
+    let mut pretty = false;
+    let mut args = Vec::new();
+    let mut raw = std::env::args().skip(1);
+
+    // Parse leading global options before the action or subcommand.
+    while let Some(arg) = raw.next() {
+        match arg.as_str() {
+            "--pretty" => pretty = true,
+            "--credentials-file" => match raw.next() {
+                Some(path) if !path.trim().is_empty() && !path.starts_with('-') => {
+                    credentials_file_override = Some(PathBuf::from(path));
+                }
+                _ => {
+                    eprintln!("--credentials-file requires a non-empty path.");
+                    return ExitCode::from(2);
+                }
+            },
+            _ => {
+                args.push(arg);
+                args.extend(raw);
+                break;
+            }
+        }
+    }
+
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["--help" | "-h"] => {
+            println!("{HELP}");
+            return ExitCode::SUCCESS;
+        }
+        ["--version"] => {
+            println!("slack-mcp {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        [] if pretty => {
+            eprintln!("--pretty requires a CLI action such as --status, --call, or auth.");
+            return ExitCode::from(2);
+        }
+        _ => {}
+    }
+
+    let config = match Config::from_env_with_credentials_file(credentials_file_override) {
         Ok(config) => config,
         Err(error) => {
             eprintln!("{error}");
@@ -30,26 +72,21 @@ async fn main() -> ExitCode {
         }
     };
 
-    let mut args = Vec::new();
-    let mut pretty = false;
-    let mut raw = std::env::args().skip(1);
-    while let Some(arg) = raw.next() {
-        match arg.as_str() {
-            "--pretty" => pretty = true,
-            "--credentials-file" => match raw.next() {
-                Some(path) if !path.trim().is_empty() => {
-                    config.credentials_file = PathBuf::from(path);
-                }
-                _ => {
-                    eprintln!("--credentials-file requires a non-empty path.");
-                    return ExitCode::from(2);
-                }
-            },
-            _ => args.push(arg),
-        }
-    }
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        eprintln!("Could not initialize async runtime.");
+        return ExitCode::FAILURE;
+    };
 
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let exit_code = runtime.block_on(run(config, &args, pretty));
+    // Bound shutdown so a blocked stdin reader on non-Linux platforms cannot hang SIGINT exit.
+    runtime.shutdown_timeout(Duration::from_millis(200));
+    exit_code
+}
+
+async fn run(config: Config, args: &[&str], pretty: bool) -> ExitCode {
     let recovery_config = config.clone();
     let print = |result: Result<Value, Failure>| {
         print_result(
@@ -58,16 +95,8 @@ async fn main() -> ExitCode {
         )
     };
 
-    match args.as_slice() {
+    match args {
         [] => serve(SlackServer::new(config)).await,
-        ["--help" | "-h"] => {
-            println!("{HELP}");
-            ExitCode::SUCCESS
-        }
-        ["--version"] => {
-            println!("slack-mcp {}", env!("CARGO_PKG_VERSION"));
-            ExitCode::SUCCESS
-        }
         ["--status"] => print(
             SlackServer::new(config)
                 .execute("slack_status", json!({}))
@@ -132,28 +161,32 @@ async fn verify_and_save_credentials(
         .await?;
     auth::save_credentials(&config.credentials_file, creds)?;
     status["authSource"] = json!("credentials-file");
+    status["credentialStorage"] = json!("local-credentials-file-0600");
     status["credentialsFile"] = json!(config.credentials_file.display().to_string());
     Ok(status)
 }
 
 async fn serve(server: SlackServer) -> ExitCode {
-    let service = match server.serve(rmcp::transport::stdio()).await {
+    let service = match server.serve(rmcp::transport::io::stdio_pipes()).await {
         Ok(service) => service,
         Err(_) => {
             eprintln!("Could not initialize the Slack MCP stdio connection.");
             return ExitCode::FAILURE;
         }
     };
+    let ct = service.cancellation_token();
     tokio::select! {
-        result = service.waiting() => {
-            if result.is_ok() {
-                ExitCode::SUCCESS
-            } else {
+        result = service.waiting() => match result {
+            Ok(QuitReason::Closed | QuitReason::Cancelled) => ExitCode::SUCCESS,
+            _ => {
                 eprintln!("Slack MCP connection ended unexpectedly.");
                 ExitCode::FAILURE
             }
+        },
+        _ = tokio::signal::ctrl_c() => {
+            ct.cancel();
+            ExitCode::SUCCESS
         }
-        _ = tokio::signal::ctrl_c() => ExitCode::SUCCESS,
     }
 }
 
