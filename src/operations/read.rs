@@ -4,7 +4,7 @@ use crate::{
     client::SlackClient,
     error::Failure,
     normalize::{self, parse_slack_link},
-    operations::{opt_bool, opt_max_chars, opt_str, opt_u64, req_str},
+    operations::{opt_bool, opt_date_ymd, opt_enum, opt_max_chars, opt_str, opt_u64, req_str},
 };
 
 pub async fn list_channels(
@@ -106,13 +106,15 @@ pub async fn list_channel_members(
     client: &SlackClient,
     map: &Map<String, Value>,
 ) -> Result<Value, Failure> {
-    let channel_id = client.resolve_channel(req_str(map, "channel")?).await?;
+    let channel = req_str(map, "channel")?;
     let limit = opt_u64(map, "limit", 100, 1, 200)?;
+    let cursor = opt_str(map, "cursor")?;
+    let channel_id = client.resolve_channel(channel).await?;
     let mut params = vec![
         ("channel", channel_id.clone()),
         ("limit", limit.to_string()),
     ];
-    if let Some(cursor) = opt_str(map, "cursor")? {
+    if let Some(cursor) = cursor {
         params.push(("cursor", cursor.to_string()));
     }
     let resp = client.call_form("conversations.members", &params).await?;
@@ -141,19 +143,19 @@ pub async fn list_channel_members(
 }
 
 pub async fn get_history(client: &SlackClient, map: &Map<String, Value>) -> Result<Value, Failure> {
-    let channel_id = client.resolve_channel(req_str(map, "channel")?).await?;
+    let channel = req_str(map, "channel")?;
     let limit = opt_u64(map, "limit", 25, 1, 200)?;
     let max_chars = opt_max_chars(map)?;
+    let cursor = opt_str(map, "cursor")?;
+    let oldest = opt_str(map, "oldest")?;
+    let latest = opt_str(map, "latest")?;
+    let channel_id = client.resolve_channel(channel).await?;
     let mut params = vec![
         ("channel", channel_id.clone()),
         ("limit", limit.to_string()),
     ];
-    for (arg, api) in [
-        ("cursor", "cursor"),
-        ("oldest", "oldest"),
-        ("latest", "latest"),
-    ] {
-        if let Some(val) = opt_str(map, arg)? {
+    for (api, val) in [("cursor", cursor), ("oldest", oldest), ("latest", latest)] {
+        if let Some(val) = val {
             params.push((api, val.to_string()));
         }
     }
@@ -189,16 +191,18 @@ pub async fn get_history(client: &SlackClient, map: &Map<String, Value>) -> Resu
 }
 
 pub async fn get_thread(client: &SlackClient, map: &Map<String, Value>) -> Result<Value, Failure> {
-    let channel_id = client.resolve_channel(req_str(map, "channel")?).await?;
+    let channel = req_str(map, "channel")?;
     let thread_ts = req_str(map, "threadTs")?;
     let limit = opt_u64(map, "limit", 50, 1, 200)?;
     let max_chars = opt_max_chars(map)?;
+    let cursor = opt_str(map, "cursor")?;
+    let channel_id = client.resolve_channel(channel).await?;
     let mut params = vec![
         ("channel", channel_id.clone()),
         ("ts", thread_ts.to_string()),
         ("limit", limit.to_string()),
     ];
-    if let Some(cursor) = opt_str(map, "cursor")? {
+    if let Some(cursor) = cursor {
         params.push(("cursor", cursor.to_string()));
     }
     let resp = client.call_form("conversations.replies", &params).await?;
@@ -234,9 +238,10 @@ pub async fn get_thread(client: &SlackClient, map: &Map<String, Value>) -> Resul
 }
 
 pub async fn get_message(client: &SlackClient, map: &Map<String, Value>) -> Result<Value, Failure> {
-    let channel_id = client.resolve_channel(req_str(map, "channel")?).await?;
+    let channel = req_str(map, "channel")?;
     let ts = req_str(map, "ts")?;
     let max_chars = opt_max_chars(map)?;
+    let channel_id = client.resolve_channel(channel).await?;
     fetch_single_message(client, &channel_id, ts, None, max_chars).await
 }
 
@@ -336,25 +341,41 @@ pub async fn search_messages(
     map: &Map<String, Value>,
 ) -> Result<Value, Failure> {
     let mut query = req_str(map, "query")?.to_string();
-    if let Some(channel) = opt_str(map, "channel")? {
-        let cleaned = channel.trim_start_matches('#');
-        query.push_str(&format!(" in:{cleaned}"));
-    }
-    if let Some(from) = opt_str(map, "from")? {
-        let cleaned = from.trim_start_matches('@');
-        query.push_str(&format!(" from:{cleaned}"));
-    }
-    if let Some(after) = opt_str(map, "after")? {
-        query.push_str(&format!(" after:{after}"));
-    }
-    if let Some(before) = opt_str(map, "before")? {
-        query.push_str(&format!(" before:{before}"));
-    }
-    let sort = opt_str(map, "sort")?.unwrap_or("timestamp");
-    let sort_dir = opt_str(map, "sortDir")?.unwrap_or("desc");
+    let channel = opt_str(map, "channel")?;
+    let from = opt_str(map, "from")?;
+    let after = opt_date_ymd(map, "after")?;
+    let before = opt_date_ymd(map, "before")?;
+    let sort = opt_enum(map, "sort", &["score", "timestamp"], "timestamp")?;
+    let sort_dir = opt_enum(map, "sortDir", &["asc", "desc"], "desc")?;
     let count = opt_u64(map, "count", 20, 1, 100)?;
     let page = opt_u64(map, "page", 1, 1, 100)?;
     let max_chars = opt_max_chars(map)?;
+    if let Some(channel) = channel {
+        let cleaned = channel.trim_start_matches('#').trim();
+        if cleaned.is_empty() || cleaned.chars().any(char::is_whitespace) {
+            return Err(Failure::new(
+                "INVALID_INPUT",
+                "Field 'channel' must be a non-empty channel name or ID without whitespace.",
+            ));
+        }
+        query.push_str(&format!(" in:{cleaned}"));
+    }
+    if let Some(from) = from {
+        let cleaned = from.trim_start_matches('@').trim();
+        if cleaned.is_empty() || cleaned.chars().any(char::is_whitespace) {
+            return Err(Failure::new(
+                "INVALID_INPUT",
+                "Field 'from' must be a non-empty username or user ID without whitespace.",
+            ));
+        }
+        query.push_str(&format!(" from:{cleaned}"));
+    }
+    if let Some(after) = after {
+        query.push_str(&format!(" after:{after}"));
+    }
+    if let Some(before) = before {
+        query.push_str(&format!(" before:{before}"));
+    }
     let resp = client
         .call_form(
             "search.messages",
@@ -586,8 +607,9 @@ pub async fn get_reactions(
     client: &SlackClient,
     map: &Map<String, Value>,
 ) -> Result<Value, Failure> {
-    let channel_id = client.resolve_channel(req_str(map, "channel")?).await?;
+    let channel = req_str(map, "channel")?;
     let ts = req_str(map, "ts")?;
+    let channel_id = client.resolve_channel(channel).await?;
     let resp = client
         .call_form(
             "reactions.get",

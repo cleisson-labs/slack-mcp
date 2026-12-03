@@ -146,9 +146,15 @@ impl ServerHandler for SlackServer {
 
     async fn list_tools(
         &self,
-        _: Option<PaginatedRequestParams>,
+        params: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        if params.and_then(|p| p.cursor).is_some() {
+            return Err(ErrorData::invalid_params(
+                "Invalid pagination cursor.",
+                None,
+            ));
+        }
         Ok(ListToolsResult::with_all_items(tools().to_vec()))
     }
 
@@ -161,6 +167,12 @@ impl ServerHandler for SlackServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        if self.get_tool(&request.name).is_none() {
+            return Err(ErrorData::invalid_params(
+                format!("Unknown Slack MCP tool: {}.", request.name),
+                Some(json!({ "code": "UNKNOWN_TOOL" })),
+            ));
+        }
         let args = Value::Object(request.arguments.unwrap_or_default());
         let result = tokio::select! {
             biased;
