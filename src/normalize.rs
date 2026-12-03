@@ -345,23 +345,23 @@ pub fn normalize_draft(draft: &Value) -> Value {
         "draftId".into(),
         json!(draft["id"].as_str().unwrap_or_default()),
     );
-    if let Some(msg_id) = draft["client_msg_id"].as_str() {
+    if let Some(msg_id) = draft["client_msg_id"].as_str().filter(|s| !s.is_empty()) {
         out.insert("clientMsgId".into(), json!(msg_id));
     }
     if let Some(dests) = draft["destinations"].as_array() {
         out.insert("destinations".into(), Value::Array(dests.clone()));
         if let Some(first) = dests.first() {
-            if let Some(ch) = first["channel_id"].as_str() {
+            if let Some(ch) = first["channel_id"].as_str().filter(|s| !s.is_empty()) {
                 out.insert("channelId".into(), json!(ch));
             }
-            if let Some(thread) = first["thread_ts"].as_str() {
+            if let Some(thread) = first["thread_ts"].as_str().filter(|s| !s.is_empty()) {
                 out.insert("threadTs".into(), json!(thread));
             }
         }
     }
     let text = drafts::extract_blocks_text(&draft["blocks"]);
     out.insert("text".into(), json!(text));
-    if let Some(ts) = draft["last_updated_ts"].as_str() {
+    if let Some(ts) = draft["last_updated_ts"].as_str().filter(|s| !s.is_empty()) {
         out.insert("lastUpdatedTs".into(), json!(ts));
     }
     if let Some(created) = draft["date_created"].as_u64() {
