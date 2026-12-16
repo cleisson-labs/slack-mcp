@@ -471,17 +471,7 @@ pub async fn search_files(
         .as_array()
         .map(|list| {
             list.iter()
-                .map(|f| {
-                    json!({
-                        "id": f["id"].as_str().unwrap_or_default(),
-                        "name": f["name"].as_str().unwrap_or_default(),
-                        "title": f["title"].as_str().unwrap_or_default(),
-                        "mimetype": f["mimetype"].as_str().unwrap_or_default(),
-                        "userId": f["user"].as_str().unwrap_or_default(),
-                        "created": f["created"].as_u64().unwrap_or(0),
-                        "permalink": f["permalink"].as_str().unwrap_or_default(),
-                    })
-                })
+                .map(normalize::normalize_file_search_item)
                 .collect()
         })
         .unwrap_or_default();

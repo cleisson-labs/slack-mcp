@@ -1,3 +1,5 @@
+mod file_media;
+mod files;
 mod read;
 mod write;
 
@@ -6,10 +8,24 @@ use std::{
     sync::OnceLock,
 };
 
-use rmcp::model::{Tool, ToolAnnotations};
+use rmcp::model::{ContentBlock, Tool, ToolAnnotations};
 use serde_json::{Map, Value, json};
 
 use crate::{client::SlackClient, error::Failure};
+
+pub struct ToolOutput {
+    pub data: Value,
+    pub extra_content: Vec<ContentBlock>,
+}
+
+impl ToolOutput {
+    pub fn json(data: Value) -> Self {
+        Self {
+            data,
+            extra_content: Vec::new(),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -179,6 +195,23 @@ const SPECS: &[ToolSpec] = &[
                     "page": { "type": "integer", "minimum": 1, "maximum": 100 }
                 }),
                 &["query"],
+            )
+        },
+    },
+    ToolSpec {
+        name: "slack_get_file",
+        description: "Inspect or read a Slack file or image by fileId or Slack file permalink. In 'auto' mode (default), returns MCP image content for png/jpeg/gif/webp, inline UTF-8 text for text/code/snippets, and metadata for other binaries. Use mode='metadata' to skip downloading bytes, or mode='download' to save up to 8 MiB into a private temporary directory (0700/0600) and return localPath.",
+        mode: Mode::ReadOnly,
+        schema: || {
+            obj(
+                json!({
+                    "fileId": { "type": "string", "description": "Slack file ID (e.g. F0123456789). Provide either fileId or url." },
+                    "url": { "type": "string", "description": "Slack file permalink (https://<workspace>.slack.com/files/<user>/<file_id>/...). Provide either fileId or url." },
+                    "mode": { "type": "string", "enum": ["auto", "metadata", "download"], "description": "Delivery mode (default: auto)" },
+                    "variant": { "type": "string", "enum": ["original", "thumb_1024", "thumb_720", "thumb_360"], "description": "Image variant to fetch (default: original)" },
+                    "maxContentChars": { "type": "integer", "minimum": 50, "maximum": 200000, "description": "Maximum UTF-8 characters returned for inline text files (default: 40000)" }
+                }),
+                &[],
             )
         },
     },
@@ -492,6 +525,16 @@ fn allowed_fields() -> &'static HashMap<&'static str, HashSet<String>> {
 }
 
 pub async fn execute(client: &SlackClient, name: &str, args: Value) -> Result<Value, Failure> {
+    execute_with_content(client, name, args)
+        .await
+        .map(|out| out.data)
+}
+
+pub async fn execute_with_content(
+    client: &SlackClient,
+    name: &str,
+    args: Value,
+) -> Result<ToolOutput, Failure> {
     let map = args
         .as_object()
         .ok_or_else(|| Failure::new("INVALID_INPUT", "Tool arguments must be a JSON object."))?;
@@ -509,7 +552,10 @@ pub async fn execute(client: &SlackClient, name: &str, args: Value) -> Result<Va
             ));
         }
     }
-    match name {
+    if name == "slack_get_file" {
+        return files::get_file(client, map).await;
+    }
+    let data = match name {
         "slack_list_channels" => read::list_channels(client, map).await,
         "slack_find_channel" => read::find_channel(client, map).await,
         "slack_get_channel_info" => read::get_channel_info(client, map).await,
@@ -541,7 +587,8 @@ pub async fn execute(client: &SlackClient, name: &str, args: Value) -> Result<Va
             "UNKNOWN_TOOL",
             &format!("Unknown Slack MCP tool: {name}."),
         )),
-    }
+    }?;
+    Ok(ToolOutput::json(data))
 }
 
 pub(crate) fn req_str<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a str, Failure> {

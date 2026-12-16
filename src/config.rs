@@ -146,6 +146,49 @@ fn is_valid_dns_label(label: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
 }
 
+fn is_loopback_http(parsed: &Url) -> bool {
+    parsed.scheme() == "http"
+        && match parsed.host() {
+            Some(Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
+            Some(Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
+            Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+            None => false,
+        }
+}
+
+pub fn validate_file_download_url(raw: &str, api_base: &str) -> Result<Url, Failure> {
+    let parsed = Url::parse(raw.trim()).map_err(|_| {
+        Failure::new(
+            "INVALID_RESPONSE",
+            "Slack returned an invalid file download URL.",
+        )
+    })?;
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
+        return Err(Failure::new(
+            "UNTRUSTED_ORIGIN",
+            "Slack file download URL must not include embedded credentials or a fragment.",
+        ));
+    }
+    let base = Url::parse(api_base.trim()).map_err(|_| {
+        Failure::new(
+            "CONFIG_ERROR",
+            "SLACK_MCP_API_BASE must be a valid Slack HTTPS URL or loopback test URL.",
+        )
+    })?;
+    let allowed = if is_loopback_http(&base) {
+        parsed.scheme() == "http" && parsed.origin() == base.origin()
+    } else {
+        is_valid_slack_https_origin(&parsed)
+    };
+    if !allowed {
+        return Err(Failure::new(
+            "UNTRUSTED_ORIGIN",
+            "Slack file download URL points outside allowed Slack HTTPS origins.",
+        ));
+    }
+    Ok(parsed)
+}
+
 pub fn validate_api_base(raw: &str) -> Result<String, Failure> {
     let parsed = Url::parse(raw.trim()).map_err(|_| {
         Failure::new(
@@ -164,18 +207,7 @@ pub fn validate_api_base(raw: &str) -> Result<String, Failure> {
             "SLACK_MCP_API_BASE must be a bare origin without path, query, or credentials.",
         ));
     }
-    let allowed = if is_valid_slack_https_origin(&parsed) {
-        true
-    } else if parsed.scheme() == "http" {
-        match parsed.host() {
-            Some(Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
-            Some(Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
-            Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-            None => false,
-        }
-    } else {
-        false
-    };
+    let allowed = is_valid_slack_https_origin(&parsed) || is_loopback_http(&parsed);
     if !allowed {
         return Err(Failure::new(
             "CONFIG_ERROR",

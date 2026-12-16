@@ -11,7 +11,13 @@ use rmcp::{
 };
 use serde_json::{Value, json};
 
-use crate::{auth, client::SlackClient, config::Config, error::Failure, operations};
+use crate::{
+    auth,
+    client::SlackClient,
+    config::Config,
+    error::Failure,
+    operations::{self, ToolOutput},
+};
 
 #[derive(Clone)]
 pub struct SlackServer {
@@ -26,16 +32,25 @@ impl SlackServer {
     }
 
     pub async fn execute(&self, name: &str, args: Value) -> Result<Value, Failure> {
-        let started = Instant::now();
-        let result = tokio::time::timeout(self.config.request_timeout, self.dispatch(name, args))
+        self.execute_with_content(name, args)
             .await
-            .unwrap_or_else(|_| {
-                Err(Failure::new(
-                    "TIMEOUT",
-                    "The Slack request exceeded its configured deadline.",
-                ))
-            })
-            .map_err(|error| auth::recover(error, &self.config));
+            .map(|out| out.data)
+    }
+
+    async fn execute_with_content(&self, name: &str, args: Value) -> Result<ToolOutput, Failure> {
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            self.config.request_timeout,
+            self.dispatch_with_content(name, args),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(Failure::new(
+                "TIMEOUT",
+                "The Slack request exceeded its configured deadline.",
+            ))
+        })
+        .map_err(|error| auth::recover(error, &self.config));
 
         if self.config.log {
             // Diagnostics only: tool name, duration and error code, never content or secrets.
@@ -51,7 +66,7 @@ impl SlackServer {
         result
     }
 
-    async fn dispatch(&self, name: &str, args: Value) -> Result<Value, Failure> {
+    async fn dispatch_with_content(&self, name: &str, args: Value) -> Result<ToolOutput, Failure> {
         let client = self.client.as_ref().map_err(Clone::clone)?;
         match name {
             "slack_status" | "slack_get_me" => {
@@ -72,22 +87,22 @@ impl SlackServer {
                     "isEnterpriseInstall": resp["is_enterprise_install"].as_bool().unwrap_or(false),
                 });
                 if name == "slack_get_me" {
-                    return Ok(json!({ "profile": profile }));
+                    return Ok(ToolOutput::json(json!({ "profile": profile })));
                 }
                 let storage = if source == "environment" {
                     "environment"
                 } else {
                     "local-credentials-file-0600"
                 };
-                Ok(json!({
+                Ok(ToolOutput::json(json!({
                     "authenticated": true,
                     "authentication": auth::Authentication::verified(),
                     "profile": profile,
                     "authSource": source,
                     "credentialStorage": storage,
-                }))
+                })))
             }
-            _ => operations::execute(client, name, args).await,
+            _ => operations::execute_with_content(client, name, args).await,
         }
     }
 }
@@ -177,15 +192,20 @@ impl ServerHandler for SlackServer {
         let result = tokio::select! {
             biased;
             _ = context.ct.cancelled() => Err(Failure::new("CANCELLED", "The Slack request was cancelled.")),
-            result = self.execute(&request.name, args) => result,
+            result = self.execute_with_content(&request.name, args) => result,
         };
         let failed = result.is_err();
-        let data = outcome(result);
-        let content = Content::json(data.clone())?;
+        let (data, extra_content) = match result {
+            Ok(output) => (outcome(Ok(output.data)), output.extra_content),
+            Err(error) => (outcome(Err(error)), Vec::new()),
+        };
+        let mut blocks = Vec::with_capacity(1 + extra_content.len());
+        blocks.push(Content::json(data.clone())?);
+        blocks.extend(extra_content);
         let mut response = if failed {
-            CallToolResult::error(vec![content])
+            CallToolResult::error(blocks)
         } else {
-            CallToolResult::success(vec![content])
+            CallToolResult::success(blocks)
         };
         response.structured_content = Some(data);
         Ok(response.into())

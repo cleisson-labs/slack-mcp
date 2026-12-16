@@ -75,6 +75,45 @@ pub fn parse_slack_link(raw: &str) -> Result<SlackLink, Failure> {
     })
 }
 
+/// Parses a Slack file permalink (`https://<workspace>.slack.com/files/<user>/<file_id>[/<slug>]`)
+/// or private file URL (`https://files.slack.com/files-pri/<team>-<file_id>/...`) into its file ID.
+pub fn parse_slack_file_link(raw: &str) -> Result<String, Failure> {
+    let url = Url::parse(raw.trim())
+        .map_err(|_| Failure::new("INVALID_INPUT", "URL must be a valid Slack file URL."))?;
+    if !crate::config::is_valid_slack_https_origin(&url) {
+        return Err(Failure::new(
+            "INVALID_INPUT",
+            "File URL must use https://*.slack.com.",
+        ));
+    }
+    let mut segments: Vec<&str> = url
+        .path_segments()
+        .map(Iterator::collect)
+        .unwrap_or_default();
+    if segments.last() == Some(&"") {
+        segments.pop();
+    }
+    let extracted = match segments.as_slice() {
+        ["files", file_id] if crate::client::is_file_id(file_id) => Some(*file_id),
+        ["files", user, file_id] | ["files", user, file_id, _]
+            if !user.is_empty() && crate::client::is_file_id(file_id) =>
+        {
+            Some(*file_id)
+        }
+        ["files-pri", team_and_file, ..] => team_and_file
+            .split_once('-')
+            .map(|(_, id)| id)
+            .filter(|id| crate::client::is_file_id(id)),
+        _ => None,
+    };
+    extracted.map(ToString::to_string).ok_or_else(|| {
+        Failure::new(
+            "INVALID_INPUT",
+            "File URL must be a valid Slack file permalink (https://<workspace>.slack.com/files/<user>/<file_id>/...).",
+        )
+    })
+}
+
 pub(crate) fn is_valid_slack_ts(value: &str) -> bool {
     let Some((secs, frac)) = value.split_once('.') else {
         return false;
@@ -237,20 +276,115 @@ pub fn normalize_message(
     if let Some(files) = msg["files"].as_array()
         && !files.is_empty()
     {
-        let compact: Vec<Value> = files
-            .iter()
-            .map(|f| {
-                json!({
-                    "id": f["id"].as_str().unwrap_or_default(),
-                    "name": f["name"].as_str().unwrap_or_default(),
-                    "mimetype": f["mimetype"].as_str().unwrap_or_default(),
-                    "permalink": f["permalink"].as_str().unwrap_or_default(),
-                })
-            })
-            .collect();
+        let compact: Vec<Value> = files.iter().map(normalize_file_summary).collect();
         out.insert("files".into(), Value::Array(compact));
     }
     Value::Object(out)
+}
+
+pub fn normalize_file_summary(f: &Value) -> Value {
+    let mut out = Map::new();
+    out.insert("id".into(), json!(f["id"].as_str().unwrap_or_default()));
+    out.insert("name".into(), json!(f["name"].as_str().unwrap_or_default()));
+    out.insert(
+        "mimetype".into(),
+        json!(f["mimetype"].as_str().unwrap_or_default()),
+    );
+    out.insert(
+        "permalink".into(),
+        json!(f["permalink"].as_str().unwrap_or_default()),
+    );
+    if let Some(title) = f["title"].as_str().filter(|s| !s.is_empty()) {
+        out.insert("title".into(), json!(title));
+    }
+    insert_optional_file_meta(&mut out, f);
+    Value::Object(out)
+}
+
+pub fn normalize_file_search_item(f: &Value) -> Value {
+    let mut out = Map::new();
+    out.insert("id".into(), json!(f["id"].as_str().unwrap_or_default()));
+    out.insert("name".into(), json!(f["name"].as_str().unwrap_or_default()));
+    out.insert(
+        "title".into(),
+        json!(f["title"].as_str().unwrap_or_default()),
+    );
+    out.insert(
+        "mimetype".into(),
+        json!(f["mimetype"].as_str().unwrap_or_default()),
+    );
+    out.insert(
+        "userId".into(),
+        json!(f["user"].as_str().unwrap_or_default()),
+    );
+    out.insert("created".into(), json!(f["created"].as_u64().unwrap_or(0)));
+    out.insert(
+        "permalink".into(),
+        json!(f["permalink"].as_str().unwrap_or_default()),
+    );
+    insert_optional_file_meta(&mut out, f);
+    Value::Object(out)
+}
+
+pub fn normalize_file(f: &Value, available_variants: &[&str]) -> Value {
+    let mut out = match normalize_file_search_item(f) {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    if let Some(ts) = f["timestamp"].as_u64() {
+        out.insert("timestamp".into(), json!(ts));
+    }
+    if let Some(lines) = f["lines"].as_u64() {
+        out.insert("lines".into(), json!(lines));
+    }
+    if let Some(access) = f["file_access"].as_str().filter(|s| !s.is_empty()) {
+        out.insert("fileAccess".into(), json!(access));
+    }
+    for (src, dst) in [
+        ("channels", "channels"),
+        ("groups", "groups"),
+        ("ims", "ims"),
+    ] {
+        if let Some(arr) = f[src].as_array().filter(|a| !a.is_empty()) {
+            out.insert(dst.into(), Value::Array(arr.clone()));
+        }
+    }
+    if f["is_external"].as_bool() == Some(true) {
+        if let Some(kind) = f["external_type"].as_str().filter(|s| !s.is_empty()) {
+            out.insert("externalType".into(), json!(kind));
+        }
+        if let Some(url) = f["external_url"].as_str().filter(|s| !s.is_empty()) {
+            out.insert("externalUrl".into(), json!(url));
+        }
+    }
+    if !available_variants.is_empty() {
+        out.insert("availableVariants".into(), json!(available_variants));
+    }
+    Value::Object(out)
+}
+
+fn insert_optional_file_meta(out: &mut Map<String, Value>, f: &Value) {
+    if let Some(filetype) = f["filetype"].as_str().filter(|s| !s.is_empty()) {
+        out.insert("filetype".into(), json!(filetype));
+    }
+    if let Some(pretty) = f["pretty_type"].as_str().filter(|s| !s.is_empty()) {
+        out.insert("prettyType".into(), json!(pretty));
+    }
+    if let Some(size) = f["size"].as_u64() {
+        out.insert("size".into(), json!(size));
+    }
+    if let Some(mode) = f["mode"].as_str().filter(|s| !s.is_empty()) {
+        out.insert("mode".into(), json!(mode));
+    }
+    if let Some(width) = f["original_w"].as_u64() {
+        out.insert("width".into(), json!(width));
+    }
+    if let Some(height) = f["original_h"].as_u64() {
+        out.insert("height".into(), json!(height));
+    }
+    if f["is_external"].as_bool() == Some(true) {
+        out.insert("isExternal".into(), json!(true));
+    }
 }
 
 pub fn normalize_channel(ch: &Value, users: &HashMap<String, String>) -> Value {

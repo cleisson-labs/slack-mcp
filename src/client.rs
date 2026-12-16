@@ -11,7 +11,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::{auth, config::Config, error::Failure};
 
-const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const CACHE_TTL: Duration = Duration::from_secs(300);
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
 const MAX_RATE_LIMIT_RETRIES: usize = 2;
@@ -36,6 +36,7 @@ const ALLOWED_METHODS: &[&str] = &[
     "drafts.delete",
     "drafts.list",
     "drafts.update",
+    "files.info",
     "reactions.add",
     "reactions.get",
     "reactions.remove",
@@ -82,6 +83,12 @@ struct DirectoryCache {
     channels_fetched_at: Option<Instant>,
     channels_truncated: bool,
     channels: Vec<Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadedFile {
+    pub bytes: Vec<u8>,
+    pub content_type: Option<String>,
 }
 
 #[derive(Clone)]
@@ -298,6 +305,102 @@ impl SlackClient {
         Err(Failure::new(
             "RATE_LIMITED",
             "Slack API rate limit exceeded after retries.",
+        ))
+    }
+
+    pub async fn download_file(&self, url: &str) -> Result<DownloadedFile, Failure> {
+        let validated = crate::config::validate_file_download_url(url, &self.config.api_base)?;
+        let (creds, _) = self.ensure_cache_creds().await?;
+
+        for attempt in 0..=MAX_RATE_LIMIT_RETRIES {
+            let response = self
+                .http
+                .get(validated.as_str())
+                .header("Authorization", format!("Bearer {}", creds.xoxc))
+                .header("Cookie", format!("d={}", creds.xoxd))
+                .send()
+                .await
+                .map_err(|err| {
+                    if err.is_timeout() {
+                        Failure::new("TIMEOUT", "Slack file download timed out.")
+                    } else {
+                        Failure::new("NETWORK_ERROR", "Could not download the Slack file.")
+                    }
+                })?;
+
+            let status = response.status();
+            let retry_after = response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_retry_after);
+
+            if status.is_redirection() {
+                return Err(Failure::new(
+                    "HTTP_REDIRECT_BLOCKED",
+                    "Slack file download returned a redirect; redirects are blocked to protect credentials.",
+                ));
+            }
+            if status.as_u16() == 429 {
+                if let Some(wait) = should_retry_rate_limit(true, attempt, retry_after) {
+                    if wait > 0 {
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                    }
+                    continue;
+                }
+                return Err(rate_limited_failure("files.download", retry_after));
+            }
+            if status.as_u16() == 401 {
+                self.invalidate_cache().await;
+                return Err(Failure::new(
+                    "AUTH_REQUIRED",
+                    "Slack rejected the session credentials while downloading the file (HTTP 401). Refresh xoxc/xoxd tokens locally.",
+                ));
+            }
+            if status.as_u16() == 403 {
+                return Err(Failure::new(
+                    "PERMISSION_DENIED",
+                    "Slack denied access to the requested file (HTTP 403).",
+                ));
+            }
+            if status.as_u16() == 404 {
+                return Err(Failure::new(
+                    "NOT_FOUND",
+                    "Requested Slack file could not be downloaded (HTTP 404).",
+                ));
+            }
+            if !status.is_success() {
+                return Err(Failure::new(
+                    "HTTP_ERROR",
+                    &format!("Slack file download returned HTTP {}.", status.as_u16()),
+                ));
+            }
+            if response
+                .content_length()
+                .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
+            {
+                return Err(Failure::new(
+                    "RESPONSE_TOO_LARGE",
+                    "Slack file exceeded the 8 MiB safety limit.",
+                ));
+            }
+            let content_type = response
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|raw| raw.split(';').next())
+                .map(|ct| ct.trim().to_ascii_lowercase())
+                .filter(|ct| !ct.is_empty());
+            let bytes = read_bounded_body(response).await?;
+            return Ok(DownloadedFile {
+                bytes,
+                content_type,
+            });
+        }
+
+        Err(Failure::new(
+            "RATE_LIMITED",
+            "Slack file download rate limit exceeded after retries.",
         ))
     }
 
@@ -627,6 +730,7 @@ fn is_retryable_method(method: &str) -> bool {
             | "conversations.members"
             | "conversations.replies"
             | "drafts.list"
+            | "files.info"
             | "reactions.get"
             | "saved.list"
             | "search.files"
@@ -754,7 +858,7 @@ fn map_slack_error(method: &str, err_code: &str, payload: &Value) -> Failure {
             ),
         ),
         "channel_not_found" | "message_not_found" | "thread_not_found" | "user_not_found"
-        | "draft_not_found" => {
+        | "draft_not_found" | "file_not_found" | "file_deleted" => {
             Failure::new("NOT_FOUND", &format!("Slack {method} failed: {err_code}."))
         }
         "draft_has_conflict" => Failure::new(
@@ -806,6 +910,15 @@ pub(crate) fn is_user_id(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() >= 9
         && matches!(bytes[0], b'U' | b'W')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+pub(crate) fn is_file_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 9
+        && bytes[0] == b'F'
         && bytes[1..]
             .iter()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
