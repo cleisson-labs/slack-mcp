@@ -24,10 +24,10 @@ slack-mcp --status
 To verify a downloaded release archive against its signed provenance attestation:
 
 ```sh
-gh attestation verify slack-mcp-v0.1.0-aarch64-apple-darwin.tar.gz \
+gh attestation verify slack-mcp-v0.2.0-aarch64-apple-darwin.tar.gz \
   --repo cleisson-labs/slack-mcp \
   --signer-workflow cleisson-labs/.github/.github/workflows/release.yml \
-  --source-ref refs/tags/v0.1.0 \
+  --source-ref refs/tags/v0.2.0 \
   --deny-self-hosted-runners
 ```
 
