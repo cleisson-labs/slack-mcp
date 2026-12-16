@@ -10,7 +10,8 @@
 - Outgoing requests disable HTTP redirects and only permit `https://slack.com`
   or `https://*.slack.com` (plus loopback `http://` strictly for local test
   fixtures), preventing token/cookie exfiltration to third-party hosts.
-- Responses are bounded to 8 MiB.
+- Responses and downloaded files are bounded to 8 MiB. File downloads via `slack_get_file` enforce the same `https://*.slack.com` origin and no-redirect checks (never allowing loopback `http://` when configured for production Slack origins), reject unexpected `text/html` login responses, and refuse externally hosted files.
+- `slack_get_file` with `mode="download"` never accepts arbitrary destination paths and never overwrites existing files: it creates a unique `0700` directory inside the OS temp directory and writes a sanitized `0600` file with `create_new`.
 
 ## Reporting a Vulnerability
 

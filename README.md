@@ -88,7 +88,8 @@ Channel parameters accept channel/DM IDs (`C...`, `G...`, `D...`), `#channel-nam
 | Reading | `slack_get_message` | Fetch one message by channel and `ts` |
 | Reading | `slack_open_link` | Parse a Slack message URL and fetch the message (and optional thread) |
 | Search | `slack_search_messages` | Search messages with Slack operators plus `channel`/`from`/`after`/`before` |
-| Search | `slack_search_files` | Search workspace files |
+| Search | `slack_search_files` | Search workspace files (with enriched size, type, and dimension metadata) |
+| Files | `slack_get_file` | Read a file or image by `fileId` or Slack file URL (`auto`: MCP `image` for PNG/JPEG/GIF/WebP, inline UTF-8 for text/snippets, metadata for binaries; `metadata`: info only; `download`: save up to 8 MiB to a private `0700`/`0600` temp directory and return `localPath`; supports `variant` thumbnails) |
 | Activity | `slack_get_unread` | Unread counts and mentions via `client.counts` (optional unread messages) |
 | Activity | `slack_list_saved` | List saved / Later items |
 | People | `slack_search_users` | Search users by name, username, or email |

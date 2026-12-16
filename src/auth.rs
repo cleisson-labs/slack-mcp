@@ -449,25 +449,27 @@ fn is_shared_or_root_dir(path: &Path, _meta: &fs::Metadata) -> bool {
     path.parent().is_none()
 }
 
-#[cfg(unix)]
-fn create_private_dir(path: &Path) -> Result<(), Failure> {
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new().mode(0o700).create(path).map_err(|_| {
-        Failure::new(
-            "CONFIG_ERROR",
-            "Could not create the Slack credentials directory.",
-        )
-    })
+pub(crate) fn create_private_dir_with(
+    path: &Path,
+    code: &str,
+    message: &str,
+) -> Result<(), Failure> {
+    #[cfg(unix)]
+    let res = {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    };
+    #[cfg(not(unix))]
+    let res = fs::create_dir(path);
+    res.map_err(|_| Failure::new(code, message))
 }
 
-#[cfg(not(unix))]
 fn create_private_dir(path: &Path) -> Result<(), Failure> {
-    fs::create_dir(path).map_err(|_| {
-        Failure::new(
-            "CONFIG_ERROR",
-            "Could not create the Slack credentials directory.",
-        )
-    })
+    create_private_dir_with(
+        path,
+        "CONFIG_ERROR",
+        "Could not create the Slack credentials directory.",
+    )
 }
 
 #[cfg(unix)]
@@ -486,44 +488,37 @@ fn set_dir_mode_0700(_path: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+pub(crate) fn write_private_file_with(
+    path: &Path,
+    bytes: &[u8],
+    code: &str,
+    create_msg: &str,
+    write_msg: &str,
+) -> Result<(), Failure> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
         .open(path)
-        .map_err(|_| {
-            Failure::new(
-                "CONFIG_ERROR",
-                "Could not create temporary Slack credentials file.",
-            )
-        })?;
+        .map_err(|_| Failure::new(code, create_msg))?;
     file.write_all(bytes)
         .and_then(|_| file.sync_all())
         .map_err(|_| {
             let _ = fs::remove_file(path);
-            Failure::new("CONFIG_ERROR", "Could not write Slack credentials file.")
+            Failure::new(code, write_msg)
         })
 }
 
-#[cfg(not(unix))]
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|_| {
-            Failure::new(
-                "CONFIG_ERROR",
-                "Could not create temporary Slack credentials file.",
-            )
-        })?;
-    file.write_all(bytes)
-        .and_then(|_| file.sync_all())
-        .map_err(|_| {
-            let _ = fs::remove_file(path);
-            Failure::new("CONFIG_ERROR", "Could not write Slack credentials file.")
-        })
+    write_private_file_with(
+        path,
+        bytes,
+        "CONFIG_ERROR",
+        "Could not create temporary Slack credentials file.",
+        "Could not write Slack credentials file.",
+    )
 }
