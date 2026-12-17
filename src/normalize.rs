@@ -474,6 +474,10 @@ pub fn normalize_user(user: &Value) -> Value {
 }
 
 pub fn normalize_draft(draft: &Value) -> Value {
+    normalize_draft_with_blocks(draft, false)
+}
+
+pub fn normalize_draft_with_blocks(draft: &Value, include_blocks: bool) -> Value {
     let mut out = Map::new();
     out.insert(
         "draftId".into(),
@@ -511,6 +515,9 @@ pub fn normalize_draft(draft: &Value) -> Value {
     }
     if draft["is_deleted"].as_bool() == Some(true) {
         out.insert("isDeleted".into(), json!(true));
+    }
+    if include_blocks && let Some(blocks) = draft["blocks"].as_array() {
+        out.insert("blocks".into(), Value::Array(blocks.clone()));
     }
     Value::Object(out)
 }

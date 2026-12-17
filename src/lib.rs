@@ -5,4 +5,6 @@ pub mod drafts;
 pub mod error;
 pub mod normalize;
 pub mod operations;
+mod rich_text;
+mod rich_text_inline;
 pub mod server;

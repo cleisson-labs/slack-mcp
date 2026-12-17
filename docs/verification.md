@@ -63,3 +63,39 @@ Executed once against a real authenticated workspace after owner authorization, 
 - Linux/Windows runtime behavior and CI MSRV (`1.89.0`) / `cargo-deny` / CodeQL jobs were not executed locally.
 - Files larger than 8 MiB remain blocked by the response size cap (images can be inspected via `variant` thumbnails when available).
 - Externally hosted files (e.g. Google Drive) return metadata only in `mode: "metadata"` and `UNSUPPORTED_FILE` when content delivery is requested.
+
+## Native drafts reliability and Slack `mrkdwn` formatting (`v0.3.0`)
+
+2026-12-17, macOS (`aarch64-apple-darwin`, Rust 1.100.1).
+
+### Local automated checks
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --check` | Passed. |
+| `cargo test --locked` | Passed: 45 tests (2 unit tests; 43 integration tests including `tests/drafts_v03.rs` covering destination sanitization, `user_ids`-only preservation, `+1 µs` timestamp advancement and carry, stale `DRAFT_CONFLICT` metadata without body leakage, `attached_draft_exists` conflict details, `replaceExisting`, and `includeBlocks`, plus `tests/rich_text.rs` covering Slack `mrkdwn` → `rich_text` conversion and literal boundary cases, and updated `tests/mcp_schema_validation.rs` and `tests/integration.rs`). |
+| `cargo clippy --locked --all-targets -- -D warnings` | Passed (0 warnings). |
+| `cargo build --release --locked` | Passed: stripped macOS arm64 binary `2.4M`. |
+
+### Live contract probe and smoke test
+
+Executed against an authorized self-DM thread using the release binary on a throwaway scratch draft (deleted at the end of the run), recording metadata only (no tokens, channel names, or message text):
+
+| Check | Result |
+| --- | --- |
+| Raw `drafts.list` destination shape | Confirmed Slack returns both `channel_id` and `user_ids` alongside read-only fields (`broadcast: false`, `message_ts` on sent drafts) on channel and DM drafts; echoing both into `drafts.update` returns `both_user_ids_and_channel_id_provided_in_destination`. |
+| Raw `drafts.list` `is_active` filter | Without `is_active=true`, `limit=20` returned 20 entries (1 active, 8 deleted, 11 sent) with `has_more: true` and no `next_cursor`; with `is_active=true`, it returned only the active draft (`deleted: 0`, `sent: 0`, `has_more: false`). |
+| Raw `client_last_updated_ts` semantics | Confirmed Slack's `drafts.update` and `drafts.delete` reject `<= last_updated_ts` with `draft_has_conflict`, accept `last_updated_ts + 1 µs` (6-decimal format), and shift the decimal point 10x when given 7 fractional digits. |
+| `slack_create_draft` (Slack `mrkdwn` input) | `rc: 0`, `success: true`; Slack accepted generated `rich_text` elements (`rich_text_section` with `code`/`bold`/`italic`/`strike`/`bold+italic`, `rich_text_quote`, bullet lists at indent `0` and `1`, ordered list with `offset: 2`, `rich_text_preformatted`, `user`, `link`, `emoji`). |
+| `slack_list_drafts` (default vs `includeBlocks: true`) | Default omitted `blocks` (`false`); `includeBlocks: true` returned `blocks` (`true`) matching the generated element structure. |
+| `slack_update_draft` (auto-resolved destination and ts) | `rc: 0`, `success: true`, omitting `channel`, `threadTs`, and `lastUpdatedTs`. |
+| `slack_update_draft` (stale `lastUpdatedTs`) | `rc: 1`, `code: "DRAFT_CONFLICT"`, message included latest server `lastUpdatedTs`. |
+| `slack_create_draft` (duplicate, default `replaceExisting: false`) | `rc: 1`, `code: "DRAFT_CONFLICT"`, message included existing `draftId` and `lastUpdatedTs`. |
+| `slack_create_draft` (duplicate, `replaceExisting: true`) | `rc: 0`, `success: true`, `replaced: true`, preserved existing `draftId`. |
+| `slack_delete_draft` (auto-resolved `lastUpdatedTs`) | `rc: 0`, `success: true`, `deleted: true` (scratch draft removed). |
+
+### Notes and limits
+
+- Linux/Windows runtime behavior and CI MSRV (`1.89.0`) / `cargo-deny` / CodeQL jobs were not executed locally.
+- Live `drafts.*` verification remains owner-authorized and manual; automated tests stay offline against local loopback mock HTTP servers.
+

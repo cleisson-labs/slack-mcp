@@ -861,9 +861,30 @@ fn map_slack_error(method: &str, err_code: &str, payload: &Value) -> Failure {
         | "draft_not_found" | "file_not_found" | "file_deleted" => {
             Failure::new("NOT_FOUND", &format!("Slack {method} failed: {err_code}."))
         }
-        "draft_has_conflict" => Failure::new(
+        "draft_has_conflict" => {
+            let mut msg = "Draft was modified in Slack; fetch its latest lastUpdatedTs via slack_list_drafts and retry.".to_string();
+            let latest_ts = payload["draft"]["last_updated_ts"]
+                .as_str()
+                .or_else(|| payload["last_updated_ts"].as_str())
+                .map(str::trim)
+                .filter(|s| crate::drafts::next_client_last_updated_ts(s).is_some());
+            if let Some(ts) = latest_ts {
+                msg.push_str(&format!(" (latest lastUpdatedTs: {ts})"));
+            }
+            if let Some(detail) = payload["response_metadata"]["messages"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                msg.push_str(&format!(" Detail: {detail}"));
+            }
+            Failure::new("DRAFT_CONFLICT", &msg)
+        }
+        "attached_draft_exists" => Failure::new(
             "DRAFT_CONFLICT",
-            "Draft was modified in Slack; fetch its latest lastUpdatedTs via slack_list_drafts and retry.",
+            "An active draft already exists for this channel or thread (attached_draft_exists). Call slack_update_draft or set replaceExisting=true to replace it.",
         ),
         "not_in_channel"
         | "cant_update_message"

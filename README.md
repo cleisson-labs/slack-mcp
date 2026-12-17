@@ -24,10 +24,10 @@ slack-mcp --status
 To verify a downloaded release archive against its signed provenance attestation:
 
 ```sh
-gh attestation verify slack-mcp-v0.2.0-aarch64-apple-darwin.tar.gz \
+gh attestation verify slack-mcp-v0.3.0-aarch64-apple-darwin.tar.gz \
   --repo cleisson-labs/slack-mcp \
   --signer-workflow cleisson-labs/.github/.github/workflows/release.yml \
-  --source-ref refs/tags/v0.2.0 \
+  --source-ref refs/tags/v0.3.0 \
   --deny-self-hosted-runners
 ```
 
@@ -98,9 +98,9 @@ Channel parameters accept channel/DM IDs (`C...`, `G...`, `D...`), `#channel-nam
 | Reactions | `slack_get_reactions` | Get reactions on a message |
 | Reactions | `slack_add_reaction` | Add an emoji reaction |
 | Reactions | `slack_remove_reaction` | Remove an emoji reaction |
-| **Native drafts** | `slack_list_drafts` | List active unsent drafts from Slack's **Drafts & Sent** |
-| **Native drafts** | `slack_create_draft` | Create a native Slack draft in a channel, DM, or thread (optional `dateScheduled`) |
-| **Native drafts** | `slack_update_draft` | Update an existing Slack draft (auto-resolves `lastUpdatedTs` and destination) |
+| **Native drafts** | `slack_list_drafts` | List active unsent drafts from Slack's **Drafts & Sent** (optional `includeBlocks`) |
+| **Native drafts** | `slack_create_draft` | Create a native Slack draft in a channel, DM, or thread from Slack `mrkdwn` (optional `dateScheduled`, `replaceExisting`, explicit `blocks`) |
+| **Native drafts** | `slack_update_draft` | Update an existing Slack draft from Slack `mrkdwn` (auto-resolves `lastUpdatedTs` and sanitizes destinations) |
 | **Native drafts** | `slack_delete_draft` | Delete an existing Slack draft (auto-resolves `lastUpdatedTs`) |
 | Messaging | `slack_send_message` | Post a message or thread reply immediately |
 | Messaging | `slack_update_message` | Edit an existing message |
