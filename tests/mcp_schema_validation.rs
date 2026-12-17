@@ -203,6 +203,23 @@ async fn unknown_fields_and_invalid_args_fail_locally_before_auth_or_network() {
         ),
         (
             "slack_update_draft",
+            json!({ "draftId": "Dr01", "text": "hi", "lastUpdatedTs": "not-a-ts" }),
+        ),
+        (
+            "slack_update_draft",
+            json!({ "draftId": "Dr01", "text": "hi", "lastUpdatedTs": "1795000000.1380270" }),
+        ),
+        (
+            "slack_delete_draft",
+            json!({ "draftId": "Dr01", "lastUpdatedTs": "1795000000.1380270" }),
+        ),
+        (
+            "slack_create_draft",
+            json!({ "channel": "C0123456789", "text": "hi", "replaceExisting": "yes" }),
+        ),
+        ("slack_list_drafts", json!({ "includeBlocks": "yes" })),
+        (
+            "slack_update_draft",
             json!({ "draftId": "Dr01", "text": "hi", "threadTs": 123, "broadcast": "yes" }),
         ),
         (

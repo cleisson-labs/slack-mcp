@@ -1,3 +1,4 @@
+mod drafts;
 mod file_media;
 mod files;
 mod read;
@@ -302,7 +303,8 @@ const SPECS: &[ToolSpec] = &[
             obj(
                 json!({
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
-                    "includeSent": { "type": "boolean" }
+                    "includeSent": { "type": "boolean" },
+                    "includeBlocks": { "type": "boolean", "description": "Include the raw Slack Block Kit blocks array for each draft (default: false)" }
                 }),
                 &[],
             )
@@ -310,17 +312,18 @@ const SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "slack_create_draft",
-        description: "Create a native Slack message draft in a channel, DM, or thread so the user can review and send it from Slack's composer or Drafts & Sent.",
+        description: "Create a native Slack message draft in a channel, DM, or thread so the user can review and send it from Slack's composer or Drafts & Sent. Fails with DRAFT_CONFLICT if an active draft already exists for the destination unless replaceExisting is true.",
         mode: Mode::WriteAdditive,
         schema: || {
             obj(
                 json!({
                     "channel": { "type": "string", "description": "Target channel ID, #channel-name, @user, or U... ID" },
-                    "text": { "type": "string", "description": "Draft message text (converted to rich_text blocks unless blocks is also provided)" },
-                    "blocks": { "type": "array", "description": "Optional explicit Slack Block Kit blocks array" },
+                    "text": { "type": "string", "description": "Draft text in Slack mrkdwn (*bold*, _italic_, ~strike~, `code`, ```code```, > quote, - / 1. lists, <url|label>, <@U...>, <#C...>, :emoji:); automatically converted to native rich_text blocks unless blocks is also provided" },
+                    "blocks": { "type": "array", "description": "Optional explicit Slack Block Kit blocks array (overrides text conversion)" },
                     "threadTs": { "type": "string", "description": "Optional parent message ts to create a thread reply draft" },
                     "broadcast": { "type": "boolean", "description": "Also send thread reply to channel" },
-                    "dateScheduled": { "type": "integer", "minimum": 1, "description": "Optional Unix timestamp in seconds to schedule the draft" }
+                    "dateScheduled": { "type": "integer", "minimum": 1, "description": "Optional Unix timestamp in seconds to schedule the draft" },
+                    "replaceExisting": { "type": "boolean", "description": "If true and an active draft already exists for the same channel and thread, update it instead of failing (default: false)" }
                 }),
                 &["channel"],
             )
@@ -328,18 +331,18 @@ const SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "slack_update_draft",
-        description: "Update an existing native Slack draft by draftId. Automatically fetches current lastUpdatedTs and destination if omitted.",
+        description: "Update an existing native Slack draft by draftId. Automatically fetches current lastUpdatedTs and destination if omitted (sanitizing read-only destination fields).",
         mode: Mode::WriteOverwrite,
         schema: || {
             obj(
                 json!({
                     "draftId": { "type": "string" },
-                    "text": { "type": "string" },
-                    "blocks": { "type": "array" },
-                    "channel": { "type": "string", "description": "Optional replacement channel ID, #name, or @user" },
+                    "text": { "type": "string", "description": "Replacement text in Slack mrkdwn (*bold*, _italic_, ~strike~, `code`, ```code```, > quote, - / 1. lists, <url|label>, <@U...>, <#C...>, :emoji:); converted to native rich_text blocks unless blocks is provided" },
+                    "blocks": { "type": "array", "description": "Optional explicit Slack Block Kit blocks array (overrides text conversion)" },
+                    "channel": { "type": "string", "description": "Optional replacement channel ID, #name, or @user (replaces the full destination, so pass threadTs again to keep a thread reply)" },
                     "threadTs": { "type": "string" },
                     "broadcast": { "type": "boolean" },
-                    "lastUpdatedTs": { "type": "string", "description": "Optional concurrency timestamp from slack_list_drafts" }
+                    "lastUpdatedTs": { "type": "string", "description": "Optional concurrency timestamp from slack_list_drafts / slack_create_draft / slack_update_draft (6-decimal Slack ts; incremented internally by 1 microsecond)" }
                 }),
                 &["draftId"],
             )
@@ -353,7 +356,7 @@ const SPECS: &[ToolSpec] = &[
             obj(
                 json!({
                     "draftId": { "type": "string" },
-                    "lastUpdatedTs": { "type": "string" }
+                    "lastUpdatedTs": { "type": "string", "description": "Optional concurrency timestamp from slack_list_drafts (6-decimal Slack ts; incremented internally by 1 microsecond)" }
                 }),
                 &["draftId"],
             )
@@ -367,7 +370,7 @@ const SPECS: &[ToolSpec] = &[
             obj(
                 json!({
                     "channel": { "type": "string" },
-                    "text": { "type": "string" },
+                    "text": { "type": "string", "description": "Message text in Slack mrkdwn (*bold*, _italic_, ~strike~, `code`, ```code```, > quote, <url|label>, <@U...>, <#C...>)" },
                     "blocks": { "type": "array" },
                     "threadTs": { "type": "string" },
                     "replyBroadcast": { "type": "boolean" },
@@ -386,7 +389,7 @@ const SPECS: &[ToolSpec] = &[
                 json!({
                     "channel": { "type": "string" },
                     "ts": { "type": "string" },
-                    "text": { "type": "string" },
+                    "text": { "type": "string", "description": "Replacement message text in Slack mrkdwn (*bold*, _italic_, ~strike~, `code`, ```code```, > quote, <url|label>, <@U...>, <#C...>)" },
                     "blocks": { "type": "array" }
                 }),
                 &["channel", "ts", "text"],
@@ -572,10 +575,10 @@ pub async fn execute_with_content(
         "slack_list_usergroups" => read::list_usergroups(client, map).await,
         "slack_get_reactions" => read::get_reactions(client, map).await,
         "slack_list_saved" => read::list_saved(client, map).await,
-        "slack_list_drafts" => write::list_drafts(client, map).await,
-        "slack_create_draft" => write::create_draft(client, map).await,
-        "slack_update_draft" => write::update_draft(client, map).await,
-        "slack_delete_draft" => write::delete_draft(client, map).await,
+        "slack_list_drafts" => drafts::list_drafts(client, map).await,
+        "slack_create_draft" => drafts::create_draft(client, map).await,
+        "slack_update_draft" => drafts::update_draft(client, map).await,
+        "slack_delete_draft" => drafts::delete_draft(client, map).await,
         "slack_send_message" => write::send_message(client, map).await,
         "slack_update_message" => write::update_message(client, map).await,
         "slack_delete_message" => write::delete_message(client, map).await,
