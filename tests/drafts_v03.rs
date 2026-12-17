@@ -447,3 +447,77 @@ async fn create_draft_reports_or_replaces_attached_draft_and_list_supports_inclu
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn scheduled_draft_sets_from_composer_maps_time_errors_and_skips_list_fallback() {
+    let (base, captured) = start_mock(Box::new(|req| match req.method.as_str() {
+        "drafts.create" => match req.form.get("date_scheduled").map(String::as_str) {
+            Some("1") => json!({ "ok": false, "error": "time_in_past" }),
+            Some("9999999999") => json!({ "ok": false, "error": "time_too_far" }),
+            Some(_) if req.form.get("is_from_composer").map(String::as_str) != Some("true") => {
+                json!({ "ok": false, "error": "scheduled_draft_cannot_be_attached" })
+            }
+            _ => json!({
+                "ok": true,
+                "draft": { "id": "Dr_NEW", "destinations": [], "blocks": [], "last_updated_ts": "1795000000.000100" }
+            }),
+        },
+        "drafts.list" => json!({ "ok": true, "has_more": false, "drafts": [] }),
+        other => json!({ "ok": false, "error": format!("unexpected_{other}") }),
+    }))
+    .await;
+
+    let (server, dir) = temp_server(base);
+
+    server
+        .execute(
+            "slack_create_draft",
+            json!({ "channel": "D0123456789", "text": "Plain" }),
+        )
+        .await
+        .unwrap();
+    server
+        .execute("slack_create_draft", json!({ "channel": "D0123456789", "threadTs": "1794999999.000001", "text": "Later", "dateScheduled": 1795100000 }))
+        .await
+        .unwrap();
+
+    for (ts, code) in [(1, "time_in_past"), (9_999_999_999u64, "time_too_far")] {
+        let err = server
+            .execute(
+                "slack_create_draft",
+                json!({ "channel": "D0123456789", "text": "Bad", "dateScheduled": ts }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "INVALID_INPUT", "{err}");
+        assert!(err.message.contains(code), "{err}");
+    }
+
+    let missing = server
+        .execute("slack_delete_draft", json!({ "draftId": "Dr_MISSING" }))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code, "NOT_FOUND");
+
+    let reqs = captured.lock().unwrap();
+    let creates: Vec<&CapturedReq> = reqs
+        .iter()
+        .filter(|r| r.method == "drafts.create")
+        .collect();
+    assert_eq!(
+        creates[0].form.get("is_from_composer").map(String::as_str),
+        Some("false")
+    );
+    assert_eq!(
+        creates[1].form.get("is_from_composer").map(String::as_str),
+        Some("true")
+    );
+    let lists: Vec<&CapturedReq> = reqs.iter().filter(|r| r.method == "drafts.list").collect();
+    assert_eq!(lists.len(), 1);
+    assert_eq!(
+        lists[0].form.get("is_active").map(String::as_str),
+        Some("true")
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}

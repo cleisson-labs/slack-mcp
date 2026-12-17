@@ -99,3 +99,29 @@ Executed against an authorized self-DM thread using the release binary on a thro
 - Linux/Windows runtime behavior and CI MSRV (`1.89.0`) / `cargo-deny` / CodeQL jobs were not executed locally.
 - Live `drafts.*` verification remains owner-authorized and manual; automated tests stay offline against local loopback mock HTTP servers.
 
+## Scheduled drafts fix (`v0.3.1`)
+
+2026-12-17, macOS (`aarch64-apple-darwin`, Rust 1.100.1).
+
+### Local automated checks
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --check` | Passed. |
+| `cargo test --locked` | Passed: 46 tests (2 unit tests; 44 integration tests including scheduled draft `is_from_composer=true`, `time_in_past`/`time_too_far` mapping to `INVALID_INPUT`, and single `is_active=true` lookup without fallback in `tests/drafts_v03.rs`). |
+| `cargo clippy --locked --all-targets -- -D warnings` | Passed (0 warnings). |
+| `cargo build --release --locked` | Passed (`slack-mcp --version` reports `slack-mcp 0.3.1`). |
+
+### Live smoke test
+
+Executed against an authorized self-DM (both top-level and thread reply, 7 days in the future; both scratch drafts deleted afterward), recording metadata only:
+
+| Check | Result |
+| --- | --- |
+| `slack_create_draft` (`dateScheduled`, top-level and thread) | `rc: 0`, `success: true` for both; preserved `dateScheduled` and left the existing attached top-level draft untouched. |
+| `slack_list_drafts` (default `is_active=true`) | Returned both scheduled drafts alongside the existing attached draft (`hasMore: false`). |
+| `slack_update_draft` (scheduled draft, auto-resolved) | `rc: 0`, `success: true`, preserved `dateScheduled`. |
+| `slack_create_draft` (past and 2-year-ahead `dateScheduled`) | `rc: 1`, `code: "INVALID_INPUT"`, messages included `time_in_past` and `time_too_far`. |
+| `slack_delete_draft` (both scheduled drafts, auto-resolved) | `rc: 0`, `deleted: true` (both removed). |
+
+

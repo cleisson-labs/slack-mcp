@@ -312,7 +312,7 @@ const SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "slack_create_draft",
-        description: "Create a native Slack message draft in a channel, DM, or thread so the user can review and send it from Slack's composer or Drafts & Sent. Fails with DRAFT_CONFLICT if an active draft already exists for the destination unless replaceExisting is true.",
+        description: "Create a native Slack message draft in a channel, DM, or thread so the user can review and send it from Slack's composer or Drafts & Sent. When dateScheduled is set, Slack creates a detached scheduled draft and automatically sends it at that time unless edited or deleted. Otherwise fails with DRAFT_CONFLICT if an active draft already exists for the destination unless replaceExisting is true.",
         mode: Mode::WriteAdditive,
         schema: || {
             obj(
@@ -322,7 +322,7 @@ const SPECS: &[ToolSpec] = &[
                     "blocks": { "type": "array", "description": "Optional explicit Slack Block Kit blocks array (overrides text conversion)" },
                     "threadTs": { "type": "string", "description": "Optional parent message ts to create a thread reply draft" },
                     "broadcast": { "type": "boolean", "description": "Also send thread reply to channel" },
-                    "dateScheduled": { "type": "integer", "minimum": 1, "description": "Optional Unix timestamp in seconds to schedule the draft" },
+                    "dateScheduled": { "type": "integer", "minimum": 1, "description": "Optional future Unix timestamp in seconds. Creates a detached scheduled draft that Slack will automatically send at that time unless edited or deleted (does not replace an attached composer draft)." },
                     "replaceExisting": { "type": "boolean", "description": "If true and an active draft already exists for the same channel and thread, update it instead of failing (default: false)" }
                 }),
                 &["channel"],
