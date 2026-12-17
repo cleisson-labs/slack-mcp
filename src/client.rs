@@ -899,8 +899,16 @@ fn map_slack_error(method: &str, err_code: &str, payload: &Value) -> Failure {
             "RATE_LIMITED",
             &format!("Slack rate-limited {method}. Retry shortly."),
         ),
-        "invalid_arguments" | "invalid_cursor" | "invalid_types" | "invalid_ts_oldest"
-        | "invalid_ts_latest" | "no_text" | "msg_too_long" => {
+        "invalid_arguments"
+        | "invalid_cursor"
+        | "invalid_types"
+        | "invalid_ts_oldest"
+        | "invalid_ts_latest"
+        | "no_text"
+        | "msg_too_long"
+        | "time_in_past"
+        | "time_too_far"
+        | "scheduled_draft_cannot_be_attached" => {
             let detail = payload["response_metadata"]["messages"]
                 .as_array()
                 .and_then(|arr| arr.first())

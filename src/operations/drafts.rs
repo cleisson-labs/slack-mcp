@@ -87,12 +87,14 @@ pub async fn create_draft(
     let channel_id = client.resolve_channel(channel).await?;
     let destinations = drafts::build_destinations(&channel_id, thread_ts, broadcast);
 
+    // Slack rejects date_scheduled on attached drafts (is_from_composer=false) with scheduled_draft_cannot_be_attached.
+    let is_from_composer = if scheduled.is_some() { "true" } else { "false" };
     let mut params = vec![
         ("client_msg_id", Uuid::new_v4().to_string()),
         ("destinations", destinations.to_string()),
         ("blocks", blocks.to_string()),
         ("file_ids", "[]".to_string()),
-        ("is_from_composer", "false".to_string()),
+        ("is_from_composer", is_from_composer.to_string()),
     ];
     if let Some(scheduled) = scheduled {
         params.push(("date_scheduled", scheduled.to_string()));
@@ -421,13 +423,7 @@ async fn find_existing_draft(
     client: &SlackClient,
     draft_id: &str,
 ) -> Result<Option<Value>, Failure> {
-    if let Some(found) =
-        find_active_draft(client, true, |d| d["id"].as_str() == Some(draft_id)).await?
-    {
-        return Ok(Some(found));
-    }
-    // Fall back without is_active=true in case Slack excludes a scheduled draft from the active-only filter.
-    find_active_draft(client, false, |d| d["id"].as_str() == Some(draft_id)).await
+    find_active_draft(client, |d| d["id"].as_str() == Some(draft_id)).await
 }
 
 async fn find_attached_draft(
@@ -436,7 +432,7 @@ async fn find_attached_draft(
     thread_ts: Option<&str>,
 ) -> Result<Option<Value>, Failure> {
     let target_thread = thread_ts.map(str::trim).filter(|s| !s.is_empty());
-    find_active_draft(client, true, |d| {
+    find_active_draft(client, |d| {
         if d["date_scheduled"].as_u64().unwrap_or(0) > 0 {
             return false;
         }
@@ -455,12 +451,12 @@ async fn find_attached_draft(
 
 async fn find_active_draft(
     client: &SlackClient,
-    active_only: bool,
     predicate: impl Fn(&Value) -> bool,
 ) -> Result<Option<Value>, Failure> {
     let mut cursor = String::new();
     for _ in 0..MAX_DRAFTS_PAGES {
-        let resp = fetch_drafts_page(client, &cursor, active_only).await?;
+        // Slack's is_active=true returns both unscheduled and scheduled active drafts.
+        let resp = fetch_drafts_page(client, &cursor, true).await?;
         if let Some(found) = resp["drafts"].as_array().and_then(|list| {
             list.iter()
                 .filter(|d| d["is_deleted"].as_bool() != Some(true))
